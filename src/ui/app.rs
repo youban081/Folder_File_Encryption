@@ -17,7 +17,7 @@ use crate::pipeline::{EncryptOptions, PipelineProgress};
 use crate::ui::auth::{AuthAction, AuthState};
 use crate::ui::manual;
 use crate::ui::tray::{SystemTray, TrayAction};
-use crate::worker::{LogLevel, WorkerCommand, WorkerEvent, WorkerHandle};
+use crate::worker::{LogLevel, OriginalDeleteMode, WorkerCommand, WorkerEvent, WorkerHandle};
 
 const MAX_LOG_ENTRIES: usize = 500;
 const MIN_PASSWORD_LEN: usize = 8;
@@ -28,6 +28,20 @@ enum AppTab {
     Workspace,
     Settings,
     Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteOriginalStep {
+    /// Step 1: Ask whether to delete the encrypted original file(s)/folder(s).
+    ConfirmDelete,
+    /// Step 2: Ask whether to move to the Recycle Bin or permanently delete.
+    ChooseMethod,
+}
+
+#[derive(Debug, Clone)]
+struct PendingOriginalDelete {
+    paths: Vec<PathBuf>,
+    step: DeleteOriginalStep,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +118,7 @@ pub struct FfenApp {
     vault_search: String,
     filtered_vault_indices: Vec<usize>,
     confirm_delete_vault: Option<Uuid>,
+    pending_original_delete: Option<PendingOriginalDelete>,
 
     // Settings tab: master password change state (zeroized on submit, lock, exit, Drop).
     pw_current: String,
@@ -163,6 +178,7 @@ impl FfenApp {
             vault_search: String::new(),
             filtered_vault_indices: Vec::new(),
             confirm_delete_vault: None,
+            pending_original_delete: None,
             pw_current: String::new(),
             pw_new: String::new(),
             pw_confirm: String::new(),
@@ -307,6 +323,7 @@ impl FfenApp {
                     self.unlocked = false;
                     self.clear_vaults();
                     self.confirm_delete_vault = None;
+                    self.pending_original_delete = None;
                     self.clear_password_change_inputs();
                     self.pw_change_pending = false;
                     self.pw_change_status = None;
@@ -351,6 +368,26 @@ impl FfenApp {
                             del_note
                         ),
                     );
+                }
+                WorkerEvent::PromptDeleteOriginals { paths } => {
+                    if !paths.is_empty() {
+                        match &mut self.pending_original_delete {
+                            Some(pending) => {
+                                for p in paths {
+                                    if !pending.paths.contains(&p) {
+                                        pending.paths.push(p);
+                                    }
+                                }
+                            }
+                            None => {
+                                self.pending_original_delete = Some(PendingOriginalDelete {
+                                    paths,
+                                    step: DeleteOriginalStep::ConfirmDelete,
+                                });
+                            }
+                        }
+                        saw_activity = true;
+                    }
                 }
                 WorkerEvent::DecryptCompleted(res) => {
                     self.push_log(
@@ -477,6 +514,14 @@ impl FfenApp {
             self.push_log(
                 LogLevel::Warning,
                 "다른 작업이 진행 중입니다. 완료 후 다시 드롭하세요.",
+            );
+            return;
+        }
+
+        if self.pending_original_delete.is_some() {
+            self.push_log(
+                LogLevel::Warning,
+                "원본 삭제 확인 창을 먼저 처리한 뒤 다시 드롭하세요.",
             );
             return;
         }
@@ -1614,6 +1659,261 @@ impl FfenApp {
             }
         });
     }
+
+    fn render_delete_original_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending_snapshot) = self.pending_original_delete.clone() else {
+            return;
+        };
+
+        // Dim background and absorb stray pointer clicks while modal is open.
+        let screen_rect = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("delete_original_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen_rect.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            });
+
+        let title = match pending_snapshot.step {
+            DeleteOriginalStep::ConfirmDelete => "원본 파일 삭제 확인",
+            DeleteOriginalStep::ChooseMethod => "원본 삭제 방식 선택",
+        };
+
+        enum ModalAction {
+            Keep,
+            ProceedToChooseMethod,
+            BackToConfirm,
+            DeleteWithMode(OriginalDeleteMode),
+        }
+
+        let mut action: Option<ModalAction> = None;
+
+        egui::Window::new(title)
+            .id(egui::Id::new("delete_original_modal_window"))
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .min_width(500.0)
+            .max_width(500.0)
+            .show(ctx, |ui| {
+                match pending_snapshot.step {
+                    DeleteOriginalStep::ConfirmDelete => {
+                        Frame::new()
+                            .fill(Color32::from_rgb(16, 44, 48))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 212, 191)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(
+                                        "암호화 및 무결성 검증(AEAD + SHA-256)이 완료되었습니다.",
+                                    )
+                                    .size(12.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(94, 234, 212)),
+                                );
+                            });
+
+                        ui.add_space(10.0);
+
+                        let prompt_text = if pending_snapshot.paths.len() == 1 {
+                            "암호화된 원본 항목을 삭제하시겠습니까?".to_string()
+                        } else {
+                            format!(
+                                "암호화된 원본 항목 {}개를 삭제하시겠습니까?",
+                                pending_snapshot.paths.len()
+                            )
+                        };
+                        ui.label(
+                            RichText::new(prompt_text)
+                                .size(14.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+
+                        ui.add_space(8.0);
+                        render_delete_target_list(ui, &pending_snapshot.paths);
+
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("삭제")
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(217, 119, 6))
+                                    .min_size(egui::vec2(96.0, 32.0)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(ModalAction::ProceedToChooseMethod);
+                            }
+
+                            ui.add_space(8.0);
+
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("보존 (삭제 안 함)").strong())
+                                        .min_size(egui::vec2(130.0, 32.0)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(ModalAction::Keep);
+                            }
+                        });
+                    }
+                    DeleteOriginalStep::ChooseMethod => {
+                        let prompt_text = if pending_snapshot.paths.len() == 1 {
+                            "원본 항목을 어떤 방식으로 삭제하시겠습니까?".to_string()
+                        } else {
+                            format!(
+                                "원본 항목 {}개를 어떤 방식으로 삭제하시겠습니까?",
+                                pending_snapshot.paths.len()
+                            )
+                        };
+                        ui.label(
+                            RichText::new(prompt_text)
+                                .size(14.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+
+                        ui.add_space(8.0);
+                        render_delete_target_list(ui, &pending_snapshot.paths);
+
+                        ui.add_space(10.0);
+
+                        Frame::new()
+                            .fill(Color32::from_rgb(42, 26, 20))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(217, 119, 6)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(
+                                        "• 휴지통으로 이동: 휴지통에서 필요 시 원본을 복원할 수 있습니다.",
+                                    )
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(226, 232, 240)),
+                                );
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(
+                                        "• 완전히 삭제: 디스크에서 즉시 영구 삭제되며 복구할 수 없습니다.",
+                                    )
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(253, 186, 116)),
+                                );
+                            });
+
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new("뒤로")
+                                        .min_size(egui::vec2(64.0, 32.0)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(ModalAction::BackToConfirm);
+                            }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("완전히 삭제")
+                                                .strong()
+                                                .color(Color32::from_rgb(254, 226, 226)),
+                                        )
+                                        .fill(Color32::from_rgb(153, 27, 27))
+                                        .min_size(egui::vec2(104.0, 32.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(ModalAction::DeleteWithMode(
+                                        OriginalDeleteMode::Permanent,
+                                    ));
+                                }
+
+                                ui.add_space(6.0);
+
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("휴지통으로 이동")
+                                                .strong()
+                                                .color(Color32::from_rgb(10, 20, 24)),
+                                        )
+                                        .fill(Color32::from_rgb(45, 212, 191))
+                                        .min_size(egui::vec2(124.0, 32.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(ModalAction::DeleteWithMode(
+                                        OriginalDeleteMode::Trash,
+                                    ));
+                                }
+
+                                ui.add_space(6.0);
+
+                                if ui
+                                    .add(
+                                        egui::Button::new("취소")
+                                            .min_size(egui::vec2(64.0, 32.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(ModalAction::Keep);
+                                }
+                            });
+                        });
+                    }
+                }
+            });
+
+        if let Some(act) = action {
+            match act {
+                ModalAction::Keep => {
+                    self.pending_original_delete = None;
+                    self.push_log(LogLevel::Info, "원본 항목을 삭제하지 않고 보존했습니다.");
+                }
+                ModalAction::ProceedToChooseMethod => {
+                    if let Some(pending) = &mut self.pending_original_delete {
+                        pending.step = DeleteOriginalStep::ChooseMethod;
+                    }
+                }
+                ModalAction::BackToConfirm => {
+                    if let Some(pending) = &mut self.pending_original_delete {
+                        pending.step = DeleteOriginalStep::ConfirmDelete;
+                    }
+                }
+                ModalAction::DeleteWithMode(mode) => {
+                    if let Some(pending) = self.pending_original_delete.take() {
+                        self.send_command(WorkerCommand::DeleteOriginalPaths {
+                            paths: pending.paths,
+                            mode,
+                        });
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for FfenApp {
@@ -1685,6 +1985,8 @@ impl eframe::App for FfenApp {
         // One-time Recovery Key modal stays on top until acknowledged.
         if self.auth.is_recovery_modal_open() {
             self.auth.show_recovery_key_modal(ctx);
+        } else if self.unlocked && self.pending_original_delete.is_some() {
+            self.render_delete_original_modal(ctx);
         }
 
         // Demand-driven repaint scheduling:
@@ -1723,6 +2025,68 @@ fn status_badge(ui: &mut egui::Ui, text: &str, fill: Color32, text_color: Color3
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(11.5).strong().color(text_color));
+        });
+}
+
+fn render_delete_target_list(ui: &mut egui::Ui, paths: &[PathBuf]) {
+    Frame::new()
+        .fill(Color32::from_rgb(14, 18, 26))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 66)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ScrollArea::vertical()
+                .id_salt("delete_original_targets_scroll")
+                .max_height(140.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for path in paths {
+                        let is_dir = path.is_dir();
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| path.display().to_string());
+                        let path_str = path.display().to_string();
+
+                        ui.horizontal(|ui| {
+                            let (badge_text, bg, fg) = if is_dir {
+                                (
+                                    "폴더",
+                                    Color32::from_rgb(49, 46, 129),
+                                    Color32::from_rgb(165, 180, 252),
+                                )
+                            } else {
+                                (
+                                    "파일",
+                                    Color32::from_rgb(19, 78, 74),
+                                    Color32::from_rgb(94, 234, 212),
+                                )
+                            };
+                            status_badge(ui, badge_text, bg, fg);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(&name)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(226, 232, 240)),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&path_str)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(148, 163, 184)),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&path_str);
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
         });
 }
 

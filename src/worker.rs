@@ -46,6 +46,15 @@ pub enum LogLevel {
     Error,
 }
 
+/// How original plaintext files or directories should be deleted after encryption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OriginalDeleteMode {
+    /// Move the original file or directory to the OS Recycle Bin / Trash.
+    Trash,
+    /// Permanently remove the original file or directory from disk.
+    Permanent,
+}
+
 /// Commands sent from the UI/caller to the background worker thread.
 #[derive(Debug, Clone)]
 pub enum WorkerCommand {
@@ -67,6 +76,10 @@ pub enum WorkerCommand {
         paths: Vec<PathBuf>,
         output_dir: PathBuf,
         options: EncryptOptions,
+    },
+    DeleteOriginalPaths {
+        paths: Vec<PathBuf>,
+        mode: OriginalDeleteMode,
     },
     DecryptVault {
         vault_path: PathBuf,
@@ -120,6 +133,12 @@ pub enum WorkerEvent {
     },
     Progress(PipelineProgress),
     EncryptCompleted(EncryptResult),
+    /// Emitted after a manual `EncryptPaths` batch finishes with one or more original
+    /// paths that were preserved (`original_deleted == false`), so the UI can ask the
+    /// user whether and how to delete them.
+    PromptDeleteOriginals {
+        paths: Vec<PathBuf>,
+    },
     DecryptCompleted(DecryptResult),
     WatchStatus {
         active: bool,
@@ -446,6 +465,10 @@ impl WorkerState {
                 options,
             } => {
                 self.handle_encrypt_paths(paths, output_dir, options);
+                false
+            }
+            WorkerCommand::DeleteOriginalPaths { paths, mode } => {
+                self.handle_delete_original_paths(paths, mode);
                 false
             }
             WorkerCommand::DecryptVault {
@@ -794,6 +817,7 @@ impl WorkerState {
 
         let total_paths = paths.len();
         let progress_cb = self.emitter.progress_callback();
+        let mut prompt_delete_paths: Vec<PathBuf> = Vec::new();
 
         for (idx, path) in paths.into_iter().enumerate() {
             let label = format!(
@@ -815,6 +839,7 @@ impl WorkerState {
 
             match result {
                 Ok(enc_res) => {
+                    let should_prompt = !enc_res.original_deleted;
                     self.emitter.log(
                         LogLevel::Success,
                         format!(
@@ -826,6 +851,9 @@ impl WorkerState {
                         ),
                     );
                     self.emitter.emit(WorkerEvent::EncryptCompleted(enc_res));
+                    if should_prompt {
+                        prompt_delete_paths.push(path);
+                    }
                     if let Some(ks) = self.keystore.as_ref() {
                         if let Ok(vaults) = ks.list_vaults() {
                             self.emitter.emit(WorkerEvent::VaultList(vaults));
@@ -842,6 +870,81 @@ impl WorkerState {
                 Err(e) => {
                     self.emitter
                         .error(format!("Failed to encrypt '{}': {e}", path.display()));
+                }
+            }
+        }
+
+        self.emitter.busy(false, "");
+
+        if !prompt_delete_paths.is_empty() {
+            self.emitter.emit(WorkerEvent::PromptDeleteOriginals {
+                paths: prompt_delete_paths,
+            });
+        }
+    }
+
+    fn handle_delete_original_paths(&mut self, paths: Vec<PathBuf>, mode: OriginalDeleteMode) {
+        if self.keystore.is_none() {
+            self.emitter.error(FfenError::KeystoreLocked.to_string());
+            return;
+        }
+
+        if paths.is_empty() {
+            return;
+        }
+
+        let busy_label = match mode {
+            OriginalDeleteMode::Trash => "원본을 휴지통으로 이동 중...",
+            OriginalDeleteMode::Permanent => "원본을 완전히 삭제 중...",
+        };
+        self.emitter.busy(true, busy_label);
+
+        for path in paths {
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.emitter.log(
+                        LogLevel::Warning,
+                        format!("원본 항목을 찾을 수 없어 건너뜁니다: {}", path.display()),
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    self.emitter
+                        .error(format!("원본 정보 확인 실패 '{}': {e}", path.display()));
+                    continue;
+                }
+            };
+
+            let delete_res: std::result::Result<(), String> = match mode {
+                OriginalDeleteMode::Trash => trash::delete(&path).map_err(|e| e.to_string()),
+                OriginalDeleteMode::Permanent => {
+                    let res = if meta.is_dir() {
+                        fs::remove_dir_all(&path)
+                    } else {
+                        fs::remove_file(&path)
+                    };
+                    res.map_err(|e| e.to_string())
+                }
+            };
+
+            match delete_res {
+                Ok(()) => {
+                    let msg = match mode {
+                        OriginalDeleteMode::Trash => {
+                            format!("원본을 휴지통으로 이동했습니다: {}", path.display())
+                        }
+                        OriginalDeleteMode::Permanent => {
+                            format!("원본을 완전히 삭제했습니다: {}", path.display())
+                        }
+                    };
+                    self.emitter.log(LogLevel::Success, msg);
+                }
+                Err(err) => {
+                    self.emitter.error(format!(
+                        "원본 삭제 실패 '{}': {err}",
+                        path.display()
+                    ));
                 }
             }
         }
@@ -1973,5 +2076,138 @@ mod tests {
         );
         assert_eq!(events.first().unwrap().current, 1);
         assert_eq!(events.last().unwrap().current, 1000);
+    }
+
+    #[test]
+    fn encrypt_paths_emits_prompt_delete_originals_and_permanent_delete_removes_them() {
+        let tmp = TempDirGuard::new("prompt_delete");
+        let db_path = tmp.path().join("keystore.ffen.db");
+        let vaults_dir = tmp.path().join("vaults");
+
+        let src_file = tmp.path().join("secret.txt");
+        fs::write(&src_file, b"sensitive payload").expect("write src file");
+        let src_dir = tmp.path().join("secret_dir");
+        fs::create_dir_all(&src_dir).expect("create src dir");
+        fs::write(src_dir.join("inner.txt"), b"nested payload").expect("write nested file");
+
+        let worker = WorkerHandle::spawn(None);
+
+        worker
+            .send(WorkerCommand::InitializeKeystore {
+                path: db_path,
+                master_password: "prompt-delete-pass-123".to_string(),
+            })
+            .expect("send InitializeKeystore");
+        wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::KeystoreInitialized { .. })
+        });
+
+        worker
+            .send(WorkerCommand::EncryptPaths {
+                paths: vec![src_file.clone(), src_dir.clone()],
+                output_dir: vaults_dir,
+                options: EncryptOptions {
+                    delete_original: false,
+                    cancel: None,
+                },
+            })
+            .expect("send EncryptPaths");
+
+        let prompted_paths = match wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::PromptDeleteOriginals { .. })
+        }) {
+            WorkerEvent::PromptDeleteOriginals { paths } => paths,
+            _ => unreachable!(),
+        };
+
+        assert_eq!(prompted_paths, vec![src_file.clone(), src_dir.clone()]);
+        assert!(src_file.exists(), "original file should still exist before user confirms");
+        assert!(src_dir.exists(), "original dir should still exist before user confirms");
+
+        worker
+            .send(WorkerCommand::DeleteOriginalPaths {
+                paths: prompted_paths,
+                mode: OriginalDeleteMode::Permanent,
+            })
+            .expect("send DeleteOriginalPaths");
+
+        wait_for_event(&worker, Duration::from_secs(10), |e| {
+            matches!(e, WorkerEvent::Busy { active: false, .. })
+        });
+
+        assert!(!src_file.exists(), "original file should be permanently deleted");
+        assert!(!src_dir.exists(), "original dir should be permanently deleted");
+
+        worker.shutdown();
+    }
+
+    #[test]
+    fn encrypt_paths_with_delete_original_true_skips_prompt() {
+        let tmp = TempDirGuard::new("skip_prompt_delete");
+        let db_path = tmp.path().join("keystore.ffen.db");
+        let vaults_dir = tmp.path().join("vaults");
+
+        let src_file = tmp.path().join("auto_del.txt");
+        fs::write(&src_file, b"auto delete payload").expect("write src file");
+
+        let worker = WorkerHandle::spawn(None);
+
+        worker
+            .send(WorkerCommand::InitializeKeystore {
+                path: db_path,
+                master_password: "skip-prompt-pass-123".to_string(),
+            })
+            .expect("send InitializeKeystore");
+        wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::KeystoreInitialized { .. })
+        });
+
+        worker
+            .send(WorkerCommand::EncryptPaths {
+                paths: vec![src_file.clone()],
+                output_dir: vaults_dir,
+                options: EncryptOptions {
+                    delete_original: true,
+                    cancel: None,
+                },
+            })
+            .expect("send EncryptPaths");
+
+        // Wait for encryption batch to complete and ensure no PromptDeleteOriginals arrives.
+        let mut saw_completed = false;
+        let mut saw_prompt = false;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            match worker.receiver().recv_timeout(Duration::from_millis(200)) {
+                Ok(WorkerEvent::EncryptCompleted(res)) => {
+                    assert!(res.original_deleted);
+                    saw_completed = true;
+                }
+                Ok(WorkerEvent::PromptDeleteOriginals { .. }) => {
+                    saw_prompt = true;
+                }
+                Ok(WorkerEvent::Busy { active: false, .. }) if saw_completed => {
+                    // Drain any immediately queued events briefly before exiting.
+                    for ev in worker.receiver().try_iter() {
+                        if matches!(ev, WorkerEvent::PromptDeleteOriginals { .. }) {
+                            saw_prompt = true;
+                        }
+                    }
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) if saw_completed => break,
+                Err(_) => {}
+            }
+        }
+
+        assert!(saw_completed, "expected EncryptCompleted");
+        assert!(
+            !saw_prompt,
+            "should not emit PromptDeleteOriginals when delete_original is already true"
+        );
+        assert!(!src_file.exists(), "original should have been deleted by pipeline");
+
+        worker.shutdown();
     }
 }
