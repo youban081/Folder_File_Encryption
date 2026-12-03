@@ -1,0 +1,15 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# ffen encrypted vaults, keystore & temporary files
+*.ffen
+*.evault
+*.enc
+keystore.ffen.db
+*.tmp
+
+# OS generated files
+.DS_Store
+Thumbs.db

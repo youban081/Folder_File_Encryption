@@ -1,0 +1,1023 @@
+//! Streaming encryption and decryption primitives (AES-256-GCM & XChaCha20-Poly1305)
+//! and `.ffen` header format definitions.
+
+use std::fmt;
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::Path;
+
+use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce as AesNonce};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::error::{FfenError, Result};
+
+/// Magic header bytes identifying a `.ffen` binary stream.
+pub const EVAULT_MAGIC: [u8; 4] = *b"FFEN";
+
+/// Current `.ffen` binary format version.
+pub const EVAULT_VERSION: u8 = 1;
+
+/// Default streaming chunk size (256 KiB).
+pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
+
+/// Maximum permitted chunk size (64 MiB) to guard against malformed headers.
+pub const MAX_CHUNK_SIZE: u32 = 64 * 1024 * 1024;
+
+/// AEAD authentication tag length in bytes (16 bytes for both AES-256-GCM and XChaCha20-Poly1305).
+pub const AEAD_TAG_LEN: usize = 16;
+
+/// Buffer capacity (1 MiB) used for buffered file I/O helpers.
+const IO_BUF_CAPACITY: usize = 1024 * 1024;
+
+/// 256-bit symmetric key wrapper that automatically zeroizes memory on drop.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct Key256([u8; 32]);
+
+impl Key256 {
+    /// Generates a cryptographically secure random 256-bit key using `OsRng`.
+    pub fn generate() -> Self {
+        let mut bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut bytes);
+        Self(bytes)
+    }
+
+    /// Constructs a `Key256` from raw bytes.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns a reference to the underlying 32-byte key array.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Key256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Key256([REDACTED])")
+    }
+}
+
+/// Supported AEAD cipher suites for `.ffen` streams.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CipherSuite {
+    /// AES-256-GCM with a 12-byte (96-bit) base nonce.
+    Aes256Gcm = 1,
+    /// XChaCha20-Poly1305 with a 24-byte (192-bit) base nonce.
+    XChaCha20Poly1305 = 2,
+}
+
+impl CipherSuite {
+    /// Returns the human-readable algorithm name.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CipherSuite::Aes256Gcm => "AES-256-GCM",
+            CipherSuite::XChaCha20Poly1305 => "XChaCha20-Poly1305",
+        }
+    }
+
+    /// Parses a `CipherSuite` from its wire byte representation.
+    pub fn from_u8(value: u8) -> Result<Self> {
+        match value {
+            1 => Ok(CipherSuite::Aes256Gcm),
+            2 => Ok(CipherSuite::XChaCha20Poly1305),
+            other => Err(FfenError::InvalidFormat(format!(
+                "unknown cipher suite id: {other}"
+            ))),
+        }
+    }
+
+    /// Returns the required base nonce length in bytes for this cipher suite.
+    pub fn nonce_len(&self) -> usize {
+        match self {
+            CipherSuite::Aes256Gcm => 12,
+            CipherSuite::XChaCha20Poly1305 => 24,
+        }
+    }
+}
+
+/// Logical encryption layer stored inside a `.ffen` stream.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayerKind {
+    /// Individual encrypted file payload.
+    File = 1,
+    /// Encrypted folder container (tar archive + manifest).
+    FolderContainer = 2,
+    /// Outer wrapper layer encrypting a folder container with an independent cipher/key.
+    OuterWrapper = 3,
+}
+
+impl LayerKind {
+    /// Returns the human-readable layer name.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LayerKind::File => "File",
+            LayerKind::FolderContainer => "FolderContainer",
+            LayerKind::OuterWrapper => "OuterWrapper",
+        }
+    }
+
+    /// Parses a `LayerKind` from its wire byte representation.
+    pub fn from_u8(value: u8) -> Result<Self> {
+        match value {
+            1 => Ok(LayerKind::File),
+            2 => Ok(LayerKind::FolderContainer),
+            3 => Ok(LayerKind::OuterWrapper),
+            other => Err(FfenError::InvalidFormat(format!(
+                "unknown layer kind id: {other}"
+            ))),
+        }
+    }
+}
+
+/// Binary header for `.ffen` encrypted streams.
+///
+/// Wire layout:
+/// - `magic`: `[u8; 4]` (`b"FFEN"`)
+/// - `version`: `u8` (`1`)
+/// - `cipher`: `u8` (`CipherSuite`)
+/// - `layer_kind`: `u8` (`LayerKind`)
+/// - `chunk_size`: `u32` LE
+/// - `entry_id`: `[u8; 16]` (UUID bytes)
+/// - `nonce_len`: `u8` (12 or 24)
+/// - `base_nonce`: `[u8; nonce_len]`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvaultHeader {
+    pub version: u8,
+    pub cipher: CipherSuite,
+    pub layer_kind: LayerKind,
+    pub chunk_size: u32,
+    pub entry_id: Uuid,
+    pub base_nonce: Vec<u8>,
+}
+
+impl EvaultHeader {
+    /// Creates a new `EvaultHeader` with a fresh random `base_nonce`.
+    pub fn new(
+        cipher: CipherSuite,
+        layer_kind: LayerKind,
+        chunk_size: u32,
+        entry_id: Uuid,
+    ) -> Result<Self> {
+        validate_chunk_size(chunk_size)?;
+        let mut base_nonce = vec![0u8; cipher.nonce_len()];
+        OsRng.fill_bytes(&mut base_nonce);
+        Ok(Self {
+            version: EVAULT_VERSION,
+            cipher,
+            layer_kind,
+            chunk_size,
+            entry_id,
+            base_nonce,
+        })
+    }
+
+    /// Serializes this header into its canonical wire byte representation.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        if self.version != EVAULT_VERSION {
+            return Err(FfenError::InvalidFormat(format!(
+                "unsupported .ffen vault version: {}",
+                self.version
+            )));
+        }
+        validate_chunk_size(self.chunk_size)?;
+        let expected_nonce_len = self.cipher.nonce_len();
+        if self.base_nonce.len() != expected_nonce_len {
+            return Err(FfenError::InvalidFormat(format!(
+                "invalid nonce length {} for {} (expected {})",
+                self.base_nonce.len(),
+                self.cipher.as_str(),
+                expected_nonce_len
+            )));
+        }
+
+        let mut buf = Vec::with_capacity(4 + 1 + 1 + 1 + 4 + 16 + 1 + expected_nonce_len);
+        buf.extend_from_slice(&EVAULT_MAGIC);
+        buf.push(self.version);
+        buf.push(self.cipher as u8);
+        buf.push(self.layer_kind as u8);
+        buf.extend_from_slice(&self.chunk_size.to_le_bytes());
+        buf.extend_from_slice(self.entry_id.as_bytes());
+        buf.push(expected_nonce_len as u8);
+        buf.extend_from_slice(&self.base_nonce);
+        Ok(buf)
+    }
+
+    /// Writes this header in binary format to `writer`.
+    pub fn write_to<W: Write>(&self, writer: &mut W) -> Result<()> {
+        let bytes = self.to_bytes()?;
+        writer.write_all(&bytes)?;
+        Ok(())
+    }
+
+    /// Reads and validates an `EvaultHeader` from `reader`.
+    pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
+        let (header, _raw) = Self::read_from_with_bytes(reader)?;
+        Ok(header)
+    }
+
+    /// Reads an `EvaultHeader` and returns both the parsed header and its exact wire bytes.
+    fn read_from_with_bytes<R: Read>(reader: &mut R) -> Result<(Self, Vec<u8>)> {
+        // Fixed prefix: 4 (magic) + 1 (ver) + 1 (cipher) + 1 (layer) + 4 (chunk) + 16 (uuid) + 1 (nonce_len) = 28 bytes
+        let mut prefix = [0u8; 28];
+        read_exact_checked(reader, &mut prefix, ".ffen header")?;
+
+        if prefix[0..4] != EVAULT_MAGIC {
+            return Err(FfenError::InvalidFormat(
+                "invalid .ffen magic bytes".to_string(),
+            ));
+        }
+
+        let version = prefix[4];
+        if version != EVAULT_VERSION {
+            return Err(FfenError::InvalidFormat(format!(
+                "unsupported .ffen vault version: {version}"
+            )));
+        }
+
+        let cipher = CipherSuite::from_u8(prefix[5])?;
+        let layer_kind = LayerKind::from_u8(prefix[6])?;
+
+        let chunk_size = u32::from_le_bytes([prefix[7], prefix[8], prefix[9], prefix[10]]);
+        validate_chunk_size(chunk_size)?;
+
+        let mut uuid_bytes = [0u8; 16];
+        uuid_bytes.copy_from_slice(&prefix[11..27]);
+        let entry_id = Uuid::from_bytes(uuid_bytes);
+
+        let nonce_len = prefix[27] as usize;
+        if nonce_len != cipher.nonce_len() {
+            return Err(FfenError::InvalidFormat(format!(
+                "nonce length mismatch: header has {nonce_len}, expected {} for {}",
+                cipher.nonce_len(),
+                cipher.as_str()
+            )));
+        }
+
+        let mut base_nonce = vec![0u8; nonce_len];
+        read_exact_checked(reader, &mut base_nonce, ".ffen base nonce")?;
+
+        let mut raw = Vec::with_capacity(28 + nonce_len);
+        raw.extend_from_slice(&prefix);
+        raw.extend_from_slice(&base_nonce);
+
+        let header = Self {
+            version,
+            cipher,
+            layer_kind,
+            chunk_size,
+            entry_id,
+            base_nonce,
+        };
+        Ok((header, raw))
+    }
+}
+
+/// Reads and parses only the `EvaultHeader` from a file on disk.
+pub fn read_evault_header(path: &Path) -> Result<EvaultHeader> {
+    let mut file = File::open(path)?;
+    EvaultHeader::read_from(&mut file)
+}
+
+/// Statistics returned after encrypting a stream or file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncryptStats {
+    pub header: EvaultHeader,
+    pub plaintext_bytes: u64,
+    pub ciphertext_bytes: u64,
+    pub plaintext_sha256: [u8; 32],
+    pub ciphertext_sha256: [u8; 32],
+}
+
+/// Statistics returned after decrypting or verifying a stream or file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecryptStats {
+    pub header: EvaultHeader,
+    pub plaintext_bytes: u64,
+    pub plaintext_sha256: [u8; 32],
+}
+
+/// Encrypts a plaintext stream into `.ffen` chunked AEAD format.
+///
+/// `on_progress` is invoked after each chunk with the cumulative plaintext byte count processed.
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
+    reader: &mut R,
+    writer: &mut W,
+    key: &Key256,
+    cipher: CipherSuite,
+    layer_kind: LayerKind,
+    entry_id: Uuid,
+    chunk_size: u32,
+    mut on_progress: F,
+) -> Result<EncryptStats> {
+    let header = EvaultHeader::new(cipher, layer_kind, chunk_size, entry_id)?;
+    let header_bytes = header.to_bytes()?;
+    let aead = AeadCipher::new(cipher, key);
+
+    let mut out = HashingWriter::new(writer);
+    out.write_all(&header_bytes)?;
+
+    let mut plaintext_hasher = Sha256::new();
+    let mut plaintext_bytes: u64 = 0;
+
+    let nonce_len = header.base_nonce.len();
+    let nonce_offset = nonce_len - 8;
+    let mut nonce_buf = [0u8; 24];
+    nonce_buf[..nonce_len].copy_from_slice(&header.base_nonce);
+
+    let header_len = header_bytes.len();
+    let mut aad_buf = [0u8; 64];
+    debug_assert!(header_len + 9 <= aad_buf.len());
+    aad_buf[..header_len].copy_from_slice(&header_bytes);
+
+    let chunk_cap = chunk_size as usize;
+    // Reusable frame buffer with 16-byte-aligned payload for SIMD/AES-NI/SHA-NI:
+    // [12-byte pad][4-byte ct_len LE][chunk_cap plaintext/ciphertext][16-byte AEAD tag]
+    const PAYLOAD_OFFSET: usize = 16;
+    const LEN_OFFSET: usize = PAYLOAD_OFFSET - 4;
+    let frame_cap = PAYLOAD_OFFSET + chunk_cap + AEAD_TAG_LEN;
+    let mut cur_buf = vec![0u8; frame_cap];
+    let mut next_buf = vec![0u8; frame_cap];
+
+    let mut cur_len = read_chunk(reader, &mut cur_buf[PAYLOAD_OFFSET..PAYLOAD_OFFSET + chunk_cap])?;
+    let mut chunk_index: u64 = 0;
+
+    loop {
+        let (is_final, next_len) = if cur_len < chunk_cap {
+            (true, 0)
+        } else {
+            let n = read_chunk(
+                reader,
+                &mut next_buf[PAYLOAD_OFFSET..PAYLOAD_OFFSET + chunk_cap],
+            )?;
+            (n == 0, n)
+        };
+
+        let pt_slice = &mut cur_buf[PAYLOAD_OFFSET..PAYLOAD_OFFSET + cur_len];
+        plaintext_hasher.update(&*pt_slice);
+        plaintext_bytes = plaintext_bytes
+            .checked_add(cur_len as u64)
+            .ok_or_else(|| FfenError::Crypto("plaintext length overflow".to_string()))?;
+
+        derive_chunk_nonce_into(
+            &header.base_nonce,
+            nonce_offset,
+            chunk_index,
+            &mut nonce_buf[..nonce_len],
+        );
+        update_chunk_aad(&mut aad_buf, header_len, chunk_index, is_final);
+        let aad = &aad_buf[..header_len + 9];
+
+        let tag = aead.encrypt_in_place_detached(&nonce_buf[..nonce_len], aad, pt_slice)?;
+
+        let ct_len_usize = cur_len + AEAD_TAG_LEN;
+        let ct_len = u32::try_from(ct_len_usize)
+            .map_err(|_| FfenError::Crypto("ciphertext chunk length exceeds u32::MAX".to_string()))?;
+        cur_buf[LEN_OFFSET..PAYLOAD_OFFSET].copy_from_slice(&ct_len.to_le_bytes());
+        cur_buf[PAYLOAD_OFFSET + cur_len..PAYLOAD_OFFSET + ct_len_usize].copy_from_slice(&tag);
+        out.write_all(&cur_buf[LEN_OFFSET..PAYLOAD_OFFSET + ct_len_usize])?;
+
+        on_progress(plaintext_bytes);
+
+        if is_final {
+            break;
+        }
+
+        chunk_index = chunk_index
+            .checked_add(1)
+            .ok_or_else(|| FfenError::Crypto("chunk index overflow".to_string()))?;
+        std::mem::swap(&mut cur_buf, &mut next_buf);
+        cur_len = next_len;
+    }
+
+    let (ciphertext_bytes, ciphertext_sha256) = out.finish();
+    let plaintext_sha256: [u8; 32] = plaintext_hasher.finalize().into();
+
+    Ok(EncryptStats {
+        header,
+        plaintext_bytes,
+        ciphertext_bytes,
+        plaintext_sha256,
+        ciphertext_sha256,
+    })
+}
+
+/// Decrypts a `.ffen` chunked AEAD stream and verifies header, chunk order, and finality.
+///
+/// `on_progress` is invoked after each chunk with the cumulative plaintext byte count written.
+pub fn decrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
+    reader: &mut R,
+    writer: &mut W,
+    key: &Key256,
+    mut on_progress: F,
+) -> Result<DecryptStats> {
+    let (header, header_bytes) = EvaultHeader::read_from_with_bytes(reader)?;
+    let aead = AeadCipher::new(header.cipher, key);
+    let max_ct_len = header.chunk_size as usize + AEAD_TAG_LEN;
+
+    let mut plaintext_hasher = Sha256::new();
+    let mut plaintext_bytes: u64 = 0;
+    let mut chunk_index: u64 = 0;
+
+    let mut next_len_bytes = match read_u32_or_eof(reader)? {
+        Some(bytes) => bytes,
+        None => {
+            return Err(FfenError::InvalidFormat(
+                "truncated .ffen stream: missing encrypted chunks".to_string(),
+            ));
+        }
+    };
+
+    let nonce_len = header.base_nonce.len();
+    let nonce_offset = nonce_len - 8;
+    let mut nonce_buf = [0u8; 24];
+    nonce_buf[..nonce_len].copy_from_slice(&header.base_nonce);
+
+    let header_len = header_bytes.len();
+    let mut aad_buf = [0u8; 64];
+    debug_assert!(header_len + 9 <= aad_buf.len());
+    aad_buf[..header_len].copy_from_slice(&header_bytes);
+
+    let mut ct_buf = Vec::new();
+
+    loop {
+        let ct_len = u32::from_le_bytes(next_len_bytes) as usize;
+        if ct_len < AEAD_TAG_LEN || ct_len > max_ct_len {
+            return Err(FfenError::InvalidFormat(format!(
+                "invalid chunk ciphertext length {ct_len} (expected {AEAD_TAG_LEN}..={max_ct_len})"
+            )));
+        }
+
+        ct_buf.resize(ct_len, 0);
+        read_exact_checked(reader, &mut ct_buf, "chunk ciphertext")?;
+
+        let lookahead = read_u32_or_eof(reader)?;
+        let is_final = lookahead.is_none();
+
+        derive_chunk_nonce_into(
+            &header.base_nonce,
+            nonce_offset,
+            chunk_index,
+            &mut nonce_buf[..nonce_len],
+        );
+        update_chunk_aad(&mut aad_buf, header_len, chunk_index, is_final);
+        let aad = &aad_buf[..header_len + 9];
+
+        let pt_len = ct_len - AEAD_TAG_LEN;
+        let (pt_buf, tag_slice) = ct_buf.split_at_mut(pt_len);
+        let tag: &[u8; AEAD_TAG_LEN] = (&*tag_slice)
+            .try_into()
+            .expect("tag_slice length is always AEAD_TAG_LEN");
+        aead.decrypt_in_place_detached(&nonce_buf[..nonce_len], aad, pt_buf, tag)?;
+
+        writer.write_all(pt_buf)?;
+        plaintext_hasher.update(pt_buf);
+        plaintext_bytes = plaintext_bytes
+            .checked_add(pt_len as u64)
+            .ok_or_else(|| FfenError::Crypto("plaintext length overflow".to_string()))?;
+
+        on_progress(plaintext_bytes);
+
+        match lookahead {
+            Some(bytes) => {
+                next_len_bytes = bytes;
+                chunk_index = chunk_index
+                    .checked_add(1)
+                    .ok_or_else(|| FfenError::InvalidFormat("chunk index overflow".to_string()))?;
+            }
+            None => break,
+        }
+    }
+
+    let plaintext_sha256: [u8; 32] = plaintext_hasher.finalize().into();
+
+    Ok(DecryptStats {
+        header,
+        plaintext_bytes,
+        plaintext_sha256,
+    })
+}
+
+/// Verifies a `.ffen` stream by decrypting into `std::io::sink()` while checking all AEAD tags
+/// and computing the plaintext SHA-256 digest.
+pub fn verify_stream<R: Read>(reader: &mut R, key: &Key256) -> Result<DecryptStats> {
+    let mut sink = io::sink();
+    decrypt_stream(reader, &mut sink, key, |_| {})
+}
+
+/// Encrypts `src` into `dst` using `DEFAULT_CHUNK_SIZE`.
+pub fn encrypt_file(
+    src: &Path,
+    dst: &Path,
+    key: &Key256,
+    cipher: CipherSuite,
+    layer_kind: LayerKind,
+    entry_id: Uuid,
+) -> Result<EncryptStats> {
+    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, File::open(src)?);
+    let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, File::create(dst)?);
+    let stats = encrypt_stream(
+        &mut reader,
+        &mut writer,
+        key,
+        cipher,
+        layer_kind,
+        entry_id,
+        DEFAULT_CHUNK_SIZE,
+        |_| {},
+    )?;
+    writer.flush()?;
+    Ok(stats)
+}
+
+/// Decrypts `.ffen` file `src` into `dst`.
+pub fn decrypt_file(src: &Path, dst: &Path, key: &Key256) -> Result<DecryptStats> {
+    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, File::open(src)?);
+    let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, File::create(dst)?);
+    let stats = decrypt_stream(&mut reader, &mut writer, key, |_| {})?;
+    writer.flush()?;
+    Ok(stats)
+}
+
+/// Verifies a `.ffen` file on disk without writing plaintext output.
+pub fn verify_file(path: &Path, key: &Key256) -> Result<DecryptStats> {
+    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, File::open(path)?);
+    verify_stream(&mut reader, key)
+}
+
+enum AeadCipher {
+    Aes256Gcm(Box<Aes256Gcm>),
+    XChaCha20Poly1305(XChaCha20Poly1305),
+}
+
+impl AeadCipher {
+    fn new(suite: CipherSuite, key: &Key256) -> Self {
+        match suite {
+            CipherSuite::Aes256Gcm => {
+                Self::Aes256Gcm(Box::new(Aes256Gcm::new(key.as_bytes().into())))
+            }
+            CipherSuite::XChaCha20Poly1305 => {
+                Self::XChaCha20Poly1305(XChaCha20Poly1305::new(key.as_bytes().into()))
+            }
+        }
+    }
+
+    fn encrypt_in_place_detached(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<[u8; AEAD_TAG_LEN]> {
+        match self {
+            Self::Aes256Gcm(c) => c
+                .encrypt_in_place_detached(AesNonce::from_slice(nonce), aad, buffer)
+                .map(Into::into)
+                .map_err(|_| FfenError::Crypto("AES-256-GCM encryption failed".to_string())),
+            Self::XChaCha20Poly1305(c) => c
+                .encrypt_in_place_detached(XNonce::from_slice(nonce), aad, buffer)
+                .map(Into::into)
+                .map_err(|_| FfenError::Crypto("XChaCha20-Poly1305 encryption failed".to_string())),
+        }
+    }
+
+    fn decrypt_in_place_detached(
+        &self,
+        nonce: &[u8],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: &[u8; AEAD_TAG_LEN],
+    ) -> Result<()> {
+        match self {
+            Self::Aes256Gcm(c) => c
+                .decrypt_in_place_detached(AesNonce::from_slice(nonce), aad, buffer, tag.into())
+                .map_err(|_| FfenError::AuthenticationFailed),
+            Self::XChaCha20Poly1305(c) => c
+                .decrypt_in_place_detached(XNonce::from_slice(nonce), aad, buffer, tag.into())
+                .map_err(|_| FfenError::AuthenticationFailed),
+        }
+    }
+}
+
+struct HashingWriter<'a, W: Write> {
+    inner: &'a mut W,
+    hasher: Sha256,
+    bytes_written: u64,
+}
+
+impl<'a, W: Write> HashingWriter<'a, W> {
+    fn new(inner: &'a mut W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes_written: 0,
+        }
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        self.inner.write_all(buf)?;
+        self.hasher.update(buf);
+        self.bytes_written = self
+            .bytes_written
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| FfenError::Crypto("ciphertext length overflow".to_string()))?;
+        Ok(())
+    }
+
+    fn finish(self) -> (u64, [u8; 32]) {
+        (self.bytes_written, self.hasher.finalize().into())
+    }
+}
+
+fn validate_chunk_size(chunk_size: u32) -> Result<()> {
+    if chunk_size == 0 || chunk_size > MAX_CHUNK_SIZE {
+        return Err(FfenError::InvalidFormat(format!(
+            "invalid chunk size {chunk_size} (must be 1..={MAX_CHUNK_SIZE})"
+        )));
+    }
+    Ok(())
+}
+
+/// Derives a per-chunk nonce in place by XORing `chunk_index` (little-endian) into the last 8 bytes of `base_nonce`.
+/// Assumes `out[..nonce_offset]` already holds `base_nonce[..nonce_offset]`.
+#[inline]
+fn derive_chunk_nonce_into(
+    base_nonce: &[u8],
+    nonce_offset: usize,
+    chunk_index: u64,
+    out: &mut [u8],
+) {
+    let idx_bytes = chunk_index.to_le_bytes();
+    for i in 0..8 {
+        out[nonce_offset + i] = base_nonce[nonce_offset + i] ^ idx_bytes[i];
+    }
+}
+
+/// Updates the per-chunk AAD tail in place: `header_bytes || chunk_index (u64 LE) || is_final (u8)`.
+/// Assumes `aad_buf[..header_len]` already holds `header_bytes`.
+#[inline]
+fn update_chunk_aad(aad_buf: &mut [u8], header_len: usize, chunk_index: u64, is_final: bool) {
+    aad_buf[header_len..header_len + 8].copy_from_slice(&chunk_index.to_le_bytes());
+    aad_buf[header_len + 8] = u8::from(is_final);
+}
+
+/// Reads up to `buf.len()` bytes, looping through short reads and `ErrorKind::Interrupted`,
+/// stopping only when `buf` is full or EOF is reached.
+fn read_chunk<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(FfenError::Io(e)),
+        }
+    }
+    Ok(total)
+}
+
+/// Reads exactly `buf.len()` bytes, mapping `UnexpectedEof` to `FfenError::InvalidFormat`.
+fn read_exact_checked<R: Read>(reader: &mut R, buf: &mut [u8], label: &str) -> Result<()> {
+    match reader.read_exact(buf) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Err(FfenError::InvalidFormat(
+            format!("unexpected EOF while reading {label}"),
+        )),
+        Err(e) => Err(FfenError::Io(e)),
+    }
+}
+
+/// Reads a 4-byte chunk length prefix, returning `Ok(None)` on clean EOF (0 bytes),
+/// `Ok(Some([u8; 4]))` on 4 bytes, or `Err(InvalidFormat)` on a partial 1..3 byte read.
+fn read_u32_or_eof<R: Read>(reader: &mut R) -> Result<Option<[u8; 4]>> {
+    let mut buf = [0u8; 4];
+    let n = read_chunk(reader, &mut buf)?;
+    match n {
+        0 => Ok(None),
+        4 => Ok(Some(buf)),
+        _ => Err(FfenError::InvalidFormat(format!(
+            "truncated chunk length prefix ({n} bytes)"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn roundtrip_case(cipher: CipherSuite, layer: LayerKind, payload: &[u8], chunk_size: u32) {
+        let key = Key256::generate();
+        let entry_id = Uuid::new_v4();
+
+        let mut encrypted = Vec::new();
+        let mut enc_progress = Vec::new();
+        let enc_stats = encrypt_stream(
+            &mut Cursor::new(payload),
+            &mut encrypted,
+            &key,
+            cipher,
+            layer,
+            entry_id,
+            chunk_size,
+            |n| enc_progress.push(n),
+        )
+        .expect("encrypt_stream should succeed");
+
+        assert_eq!(enc_stats.header.version, EVAULT_VERSION);
+        assert_eq!(enc_stats.header.cipher, cipher);
+        assert_eq!(enc_stats.header.layer_kind, layer);
+        assert_eq!(enc_stats.header.chunk_size, chunk_size);
+        assert_eq!(enc_stats.header.entry_id, entry_id);
+        assert_eq!(enc_stats.header.base_nonce.len(), cipher.nonce_len());
+        assert_eq!(enc_stats.plaintext_bytes, payload.len() as u64);
+        assert_eq!(enc_stats.ciphertext_bytes, encrypted.len() as u64);
+        assert_eq!(*enc_progress.last().unwrap(), payload.len() as u64);
+
+        let expected_ct_hash: [u8; 32] = Sha256::digest(&encrypted).into();
+        assert_eq!(enc_stats.ciphertext_sha256, expected_ct_hash);
+
+        let mut decrypted = Vec::new();
+        let mut dec_progress = Vec::new();
+        let dec_stats = decrypt_stream(
+            &mut Cursor::new(&encrypted),
+            &mut decrypted,
+            &key,
+            |n| dec_progress.push(n),
+        )
+        .expect("decrypt_stream should succeed");
+
+        assert_eq!(decrypted, payload);
+        assert_eq!(dec_stats.header, enc_stats.header);
+        assert_eq!(dec_stats.plaintext_bytes, payload.len() as u64);
+        assert_eq!(dec_stats.plaintext_sha256, enc_stats.plaintext_sha256);
+        assert_eq!(*dec_progress.last().unwrap(), payload.len() as u64);
+
+        let ver_stats =
+            verify_stream(&mut Cursor::new(&encrypted), &key).expect("verify_stream should succeed");
+        assert_eq!(ver_stats.header, enc_stats.header);
+        assert_eq!(ver_stats.plaintext_bytes, enc_stats.plaintext_bytes);
+        assert_eq!(ver_stats.plaintext_sha256, enc_stats.plaintext_sha256);
+    }
+
+    #[test]
+    fn roundtrip_aes256gcm_empty_single_and_multichunk() {
+        let chunk_size = 64;
+        // Empty payload
+        roundtrip_case(CipherSuite::Aes256Gcm, LayerKind::File, &[], chunk_size);
+        // Single chunk (< chunk_size)
+        roundtrip_case(
+            CipherSuite::Aes256Gcm,
+            LayerKind::File,
+            b"hello ffen aes-256-gcm",
+            chunk_size,
+        );
+        // Exact single chunk boundary
+        let exact_one: Vec<u8> = (0..64).map(|i| i as u8).collect();
+        roundtrip_case(
+            CipherSuite::Aes256Gcm,
+            LayerKind::FolderContainer,
+            &exact_one,
+            chunk_size,
+        );
+        // Multi-chunk across boundaries (exact multiple and non-multiple)
+        let exact_multi: Vec<u8> = (0..192).map(|i| (i % 251) as u8).collect();
+        roundtrip_case(
+            CipherSuite::Aes256Gcm,
+            LayerKind::FolderContainer,
+            &exact_multi,
+            chunk_size,
+        );
+        let ragged_multi: Vec<u8> = (0..215).map(|i| ((i * 7) % 256) as u8).collect();
+        roundtrip_case(
+            CipherSuite::Aes256Gcm,
+            LayerKind::File,
+            &ragged_multi,
+            chunk_size,
+        );
+    }
+
+    #[test]
+    fn roundtrip_xchacha20poly1305_empty_single_and_multichunk() {
+        let chunk_size = 64;
+        // Empty payload
+        roundtrip_case(
+            CipherSuite::XChaCha20Poly1305,
+            LayerKind::OuterWrapper,
+            &[],
+            chunk_size,
+        );
+        // Single chunk
+        roundtrip_case(
+            CipherSuite::XChaCha20Poly1305,
+            LayerKind::OuterWrapper,
+            b"hello ffen xchacha20-poly1305",
+            chunk_size,
+        );
+        // Exact single chunk boundary
+        let exact_one: Vec<u8> = (0..64).map(|i| (255 - i) as u8).collect();
+        roundtrip_case(
+            CipherSuite::XChaCha20Poly1305,
+            LayerKind::OuterWrapper,
+            &exact_one,
+            chunk_size,
+        );
+        // Multi-chunk across boundaries
+        let ragged_multi: Vec<u8> = (0..300).map(|i| ((i * 13) % 256) as u8).collect();
+        roundtrip_case(
+            CipherSuite::XChaCha20Poly1305,
+            LayerKind::OuterWrapper,
+            &ragged_multi,
+            chunk_size,
+        );
+    }
+
+    #[test]
+    fn tamper_flipped_ciphertext_byte_detected() {
+        for cipher in [CipherSuite::Aes256Gcm, CipherSuite::XChaCha20Poly1305] {
+            let key = Key256::generate();
+            let payload = vec![0xABu8; 200];
+            let mut encrypted = Vec::new();
+            encrypt_stream(
+                &mut Cursor::new(&payload),
+                &mut encrypted,
+                &key,
+                cipher,
+                LayerKind::File,
+                Uuid::new_v4(),
+                64,
+                |_| {},
+            )
+            .unwrap();
+
+            // Flip a byte in the last chunk's ciphertext/tag
+            let last = encrypted.len() - 1;
+            encrypted[last] ^= 0x01;
+
+            let err = verify_stream(&mut Cursor::new(&encrypted), &key).unwrap_err();
+            assert!(matches!(err, FfenError::AuthenticationFailed));
+        }
+    }
+
+    #[test]
+    fn tamper_flipped_header_byte_detected() {
+        for cipher in [CipherSuite::Aes256Gcm, CipherSuite::XChaCha20Poly1305] {
+            let key = Key256::generate();
+            let payload = b"header integrity check payload";
+            let mut encrypted = Vec::new();
+            encrypt_stream(
+                &mut Cursor::new(payload),
+                &mut encrypted,
+                &key,
+                cipher,
+                LayerKind::File,
+                Uuid::new_v4(),
+                64,
+                |_| {},
+            )
+            .unwrap();
+
+            // Flip a byte inside the EntryId field (offset 11..27) so header still parses cleanly
+            // but AAD verification MUST reject it.
+            let mut tampered_uuid = encrypted.clone();
+            tampered_uuid[15] ^= 0x80;
+            let err = verify_stream(&mut Cursor::new(&tampered_uuid), &key).unwrap_err();
+            assert!(matches!(err, FfenError::AuthenticationFailed));
+
+            // Flip a magic byte -> rejected as InvalidFormat
+            let mut tampered_magic = encrypted.clone();
+            tampered_magic[0] ^= 0xFF;
+            let err = verify_stream(&mut Cursor::new(&tampered_magic), &key).unwrap_err();
+            assert!(matches!(err, FfenError::InvalidFormat(_)));
+        }
+    }
+
+    #[test]
+    fn tamper_truncated_file_detected() {
+        let key = Key256::generate();
+        let payload = vec![0x42u8; 200]; // 4 chunks at chunk_size = 64
+        let mut encrypted = Vec::new();
+        let stats = encrypt_stream(
+            &mut Cursor::new(&payload),
+            &mut encrypted,
+            &key,
+            CipherSuite::Aes256Gcm,
+            LayerKind::File,
+            Uuid::new_v4(),
+            64,
+            |_| {},
+        )
+        .unwrap();
+
+        let header_len = stats.header.to_bytes().unwrap().len();
+        let first_chunk_frame_len = 4 + 64 + AEAD_TAG_LEN;
+
+        // 1. Truncated cleanly right after the first chunk (missing remaining chunks):
+        //    chunk 0 was encrypted with is_final=0, so decrypting it as final MUST fail auth.
+        let truncated_at_chunk_boundary = &encrypted[..header_len + first_chunk_frame_len];
+        let err = verify_stream(&mut Cursor::new(truncated_at_chunk_boundary), &key).unwrap_err();
+        assert!(matches!(err, FfenError::AuthenticationFailed));
+
+        // 2. Truncated mid-chunk
+        let truncated_mid = &encrypted[..encrypted.len() - 5];
+        assert!(verify_stream(&mut Cursor::new(truncated_mid), &key).is_err());
+
+        // 3. Truncated right after header (0 chunks)
+        let truncated_header_only = &encrypted[..header_len];
+        let err = verify_stream(&mut Cursor::new(truncated_header_only), &key).unwrap_err();
+        assert!(matches!(err, FfenError::InvalidFormat(_)));
+    }
+
+    #[test]
+    fn tamper_wrong_key_detected() {
+        for cipher in [CipherSuite::Aes256Gcm, CipherSuite::XChaCha20Poly1305] {
+            let key1 = Key256::generate();
+            let key2 = Key256::generate();
+            let payload = b"secret data for key1 only";
+            let mut encrypted = Vec::new();
+            encrypt_stream(
+                &mut Cursor::new(payload),
+                &mut encrypted,
+                &key1,
+                cipher,
+                LayerKind::File,
+                Uuid::new_v4(),
+                64,
+                |_| {},
+            )
+            .unwrap();
+
+            let err = verify_stream(&mut Cursor::new(&encrypted), &key2).unwrap_err();
+            assert!(matches!(err, FfenError::AuthenticationFailed));
+        }
+    }
+
+    #[test]
+    fn file_helpers_and_header_read_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("ffen_crypto_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("plain.bin");
+        let enc = dir.join("plain.ffen");
+        let dec = dir.join("restored.bin");
+
+        let data: Vec<u8> = (0..1024 * 300).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &data).unwrap();
+
+        let key = Key256::generate();
+        let entry_id = Uuid::new_v4();
+
+        let enc_stats = encrypt_file(
+            &src,
+            &enc,
+            &key,
+            CipherSuite::XChaCha20Poly1305,
+            LayerKind::OuterWrapper,
+            entry_id,
+        )
+        .unwrap();
+
+        let parsed_header = read_evault_header(&enc).unwrap();
+        assert_eq!(parsed_header, enc_stats.header);
+
+        let ver_stats = verify_file(&enc, &key).unwrap();
+        assert_eq!(ver_stats.plaintext_sha256, enc_stats.plaintext_sha256);
+        assert_eq!(ver_stats.plaintext_bytes, data.len() as u64);
+
+        let dec_stats = decrypt_file(&enc, &dec, &key).unwrap();
+        assert_eq!(dec_stats.plaintext_sha256, enc_stats.plaintext_sha256);
+        assert_eq!(std::fs::read(&dec).unwrap(), data);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cipher_and_layer_conversions_and_key_debug() {
+        assert_eq!(CipherSuite::Aes256Gcm.as_str(), "AES-256-GCM");
+        assert_eq!(CipherSuite::XChaCha20Poly1305.as_str(), "XChaCha20-Poly1305");
+        assert_eq!(CipherSuite::from_u8(1).unwrap(), CipherSuite::Aes256Gcm);
+        assert_eq!(
+            CipherSuite::from_u8(2).unwrap(),
+            CipherSuite::XChaCha20Poly1305
+        );
+        assert!(CipherSuite::from_u8(99).is_err());
+
+        assert_eq!(LayerKind::from_u8(1).unwrap(), LayerKind::File);
+        assert_eq!(LayerKind::from_u8(2).unwrap(), LayerKind::FolderContainer);
+        assert_eq!(LayerKind::from_u8(3).unwrap(), LayerKind::OuterWrapper);
+        assert!(LayerKind::from_u8(0).is_err());
+
+        let key = Key256::from_bytes([0x5Au8; 32]);
+        assert_eq!(key.as_bytes(), &[0x5Au8; 32]);
+        assert_eq!(format!("{key:?}"), "Key256([REDACTED])");
+    }
+}

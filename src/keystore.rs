@@ -1,0 +1,1584 @@
+//! Automatic Key Management System (KMS): Argon2id KDF, encrypted keystore DB,
+//! envelope key management, and recovery key backup.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use aes_gcm::{
+    aead::{Aead, KeyInit, Payload},
+    Aes256Gcm, Nonce,
+};
+use argon2::{Algorithm, Argon2, Params, Version};
+use chrono::{DateTime, Utc};
+use directories::ProjectDirs;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::error::{FfenError, Result};
+
+/// Magic identifier stored in every `keystore.ffen.db` envelope.
+pub const KEYSTORE_MAGIC: &str = "FFEN_KEYSTORE_V1";
+
+const SALT_LEN: usize = 16;
+const NONCE_LEN: usize = 12;
+const KEY_LEN: usize = 32;
+
+const AAD_MASTER_DEK: &[u8] = b"FFEN_KEYSTORE_V1:master_dek";
+const AAD_RECOVERY_DEK: &[u8] = b"FFEN_KEYSTORE_V1:recovery_dek";
+const AAD_PAYLOAD: &[u8] = b"FFEN_KEYSTORE_V1:payload";
+
+/// Classification of an encrypted entity tracked in the keystore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeyEntryKind {
+    File,
+    Folder,
+    OuterWrapper,
+}
+
+/// Metadata and key material for a single encrypted file, folder container, or outer wrapper.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyRecord {
+    pub id: Uuid,
+    pub kind: KeyEntryKind,
+    pub algorithm: String,
+    pub original_name: String,
+    pub original_rel_path: Option<String>,
+    /// 64-character hex string representing a 32-byte symmetric key; zeroized on lock/drop.
+    pub key_hex: String,
+    pub nonce_hex: String,
+    pub plaintext_sha256: String,
+    pub created_at: DateTime<Utc>,
+    pub parent_id: Option<Uuid>,
+    pub vault_path: Option<String>,
+    pub children: Vec<Uuid>,
+}
+
+impl Drop for KeyRecord {
+    fn drop(&mut self) {
+        self.key_hex.zeroize();
+    }
+}
+
+/// Summary view of a top-level vault for GUI listing without exposing raw key material.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultSummary {
+    pub id: Uuid,
+    pub kind: KeyEntryKind,
+    pub algorithm: String,
+    pub original_name: String,
+    pub vault_path: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub child_count: usize,
+}
+
+/// Argon2id KDF cost parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KdfParams {
+    /// Memory cost in KiB (default: 65536 = 64 MiB).
+    pub m_cost: u32,
+    /// Time cost / iterations (default: 3).
+    pub t_cost: u32,
+    /// Parallelism / lanes (default: 1).
+    pub p_cost: u32,
+}
+
+impl Default for KdfParams {
+    fn default() -> Self {
+        Self {
+            m_cost: 65_536,
+            t_cost: 3,
+            p_cost: 1,
+        }
+    }
+}
+
+impl KdfParams {
+    /// Lightweight Argon2id parameters for fast unit tests.
+    #[cfg(test)]
+    pub fn fast_for_test() -> Self {
+        Self {
+            m_cost: 4096,
+            t_cost: 1,
+            p_cost: 1,
+        }
+    }
+}
+
+/// On-disk JSON envelope format for `keystore.ffen.db`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KeystoreEnvelope {
+    magic: String,
+    argon2_salt_hex: String,
+    argon2_m_cost: u32,
+    argon2_t_cost: u32,
+    argon2_p_cost: u32,
+    master_wrapped_dek_nonce_hex: String,
+    master_wrapped_dek_ct_hex: String,
+    recovery_salt_hex: String,
+    recovery_wrapped_dek_nonce_hex: String,
+    recovery_wrapped_dek_ct_hex: String,
+    payload_nonce_hex: String,
+    payload_ct_hex: String,
+}
+
+/// Envelope header fields kept in memory so `save()` can re-encrypt the payload
+/// without retaining the master password or KEK.
+#[derive(Debug, Clone)]
+struct EnvelopeHeader {
+    argon2_salt_hex: String,
+    kdf_params: KdfParams,
+    master_wrapped_dek_nonce_hex: String,
+    master_wrapped_dek_ct_hex: String,
+    recovery_salt_hex: String,
+    recovery_wrapped_dek_nonce_hex: String,
+    recovery_wrapped_dek_ct_hex: String,
+}
+
+/// Encrypted local Keystore DB managing per-file/folder/wrapper keys via envelope encryption.
+pub struct Keystore {
+    path: PathBuf,
+    header: EnvelopeHeader,
+    db_key: Zeroizing<[u8; KEY_LEN]>,
+    records: HashMap<Uuid, KeyRecord>,
+    unlocked: bool,
+}
+
+impl Keystore {
+    /// Returns the default OS-appropriate keystore path (`keystore.ffen.db`),
+    /// falling back to the current working directory if no project directory is available.
+    pub fn default_path() -> PathBuf {
+        if let Some(proj_dirs) = ProjectDirs::from("com", "ffen", "ffen") {
+            proj_dirs.data_local_dir().join("keystore.ffen.db")
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join("keystore.ffen.db")
+        }
+    }
+
+    /// Returns `true` if a keystore file exists at `path`.
+    pub fn exists(path: &Path) -> bool {
+        path.is_file()
+    }
+
+    /// Initializes a brand-new encrypted keystore at `path` protected by `master_password`.
+    ///
+    /// Generates a random 256-bit `DB_KEY` and a random 256-bit Recovery Key, writes the
+    /// encrypted envelope atomically to disk, and returns `(keystore, recovery_key_string)`.
+    pub fn initialize(path: &Path, master_password: &str) -> Result<(Self, String)> {
+        Self::initialize_with_params(path, master_password, KdfParams::default())
+    }
+
+    /// Initializes a new encrypted keystore with explicit Argon2id KDF parameters.
+    pub fn initialize_with_params(
+        path: &Path,
+        master_password: &str,
+        kdf_params: KdfParams,
+    ) -> Result<(Self, String)> {
+        if master_password.is_empty() {
+            return Err(FfenError::Keystore(
+                "Master password must not be empty".to_string(),
+            ));
+        }
+
+        let db_key = random_key_32();
+        let recovery_key_bytes = random_key_32();
+        let recovery_key_str = format_recovery_key(&recovery_key_bytes);
+
+        let master_salt = random_bytes::<SALT_LEN>();
+        let recovery_salt = random_bytes::<SALT_LEN>();
+
+        let master_kek = derive_kek(master_password.as_bytes(), &master_salt, kdf_params)?;
+        let recovery_kek = derive_kek(&*recovery_key_bytes, &recovery_salt, kdf_params)?;
+
+        let (master_nonce, master_ct) = wrap_key(&master_kek, &db_key, AAD_MASTER_DEK)?;
+        let (recovery_nonce, recovery_ct) = wrap_key(&recovery_kek, &db_key, AAD_RECOVERY_DEK)?;
+
+        let header = EnvelopeHeader {
+            argon2_salt_hex: hex::encode(master_salt),
+            kdf_params,
+            master_wrapped_dek_nonce_hex: hex::encode(master_nonce),
+            master_wrapped_dek_ct_hex: hex::encode(master_ct),
+            recovery_salt_hex: hex::encode(recovery_salt),
+            recovery_wrapped_dek_nonce_hex: hex::encode(recovery_nonce),
+            recovery_wrapped_dek_ct_hex: hex::encode(recovery_ct),
+        };
+
+        let keystore = Self {
+            path: path.to_path_buf(),
+            header,
+            db_key,
+            records: HashMap::new(),
+            unlocked: true,
+        };
+
+        keystore.save()?;
+        Ok((keystore, recovery_key_str))
+    }
+
+    /// Unlocks an existing keystore at `path` using `master_password`.
+    ///
+    /// Returns [`FfenError::AuthenticationFailed`] if the password is incorrect.
+    pub fn unlock(path: &Path, master_password: &str) -> Result<Self> {
+        let envelope = read_envelope(path)?;
+        let kdf_params = KdfParams {
+            m_cost: envelope.argon2_m_cost,
+            t_cost: envelope.argon2_t_cost,
+            p_cost: envelope.argon2_p_cost,
+        };
+
+        let master_salt = decode_fixed_hex::<SALT_LEN>(&envelope.argon2_salt_hex, "argon2_salt")?;
+        let master_kek = derive_kek(master_password.as_bytes(), &master_salt, kdf_params)?;
+
+        let master_nonce = decode_fixed_hex::<NONCE_LEN>(
+            &envelope.master_wrapped_dek_nonce_hex,
+            "master_wrapped_dek_nonce",
+        )?;
+        let master_ct = decode_hex_vec(
+            &envelope.master_wrapped_dek_ct_hex,
+            "master_wrapped_dek_ct",
+        )?;
+
+        let db_key = unwrap_key(&master_kek, &master_nonce, &master_ct, AAD_MASTER_DEK)?;
+        let records = decrypt_payload(&db_key, &envelope.payload_nonce_hex, &envelope.payload_ct_hex)?;
+
+        let header = EnvelopeHeader {
+            argon2_salt_hex: envelope.argon2_salt_hex,
+            kdf_params,
+            master_wrapped_dek_nonce_hex: envelope.master_wrapped_dek_nonce_hex,
+            master_wrapped_dek_ct_hex: envelope.master_wrapped_dek_ct_hex,
+            recovery_salt_hex: envelope.recovery_salt_hex,
+            recovery_wrapped_dek_nonce_hex: envelope.recovery_wrapped_dek_nonce_hex,
+            recovery_wrapped_dek_ct_hex: envelope.recovery_wrapped_dek_ct_hex,
+        };
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            header,
+            db_key,
+            records,
+            unlocked: true,
+        })
+    }
+
+    /// Unlocks an existing keystore using the 256-bit `recovery_key`, re-wraps the
+    /// internal `DB_KEY` with `new_master_password`, and atomically saves the updated keystore.
+    pub fn unlock_with_recovery_key(
+        path: &Path,
+        recovery_key: &str,
+        new_master_password: &str,
+    ) -> Result<Self> {
+        if new_master_password.is_empty() {
+            return Err(FfenError::Keystore(
+                "New master password must not be empty".to_string(),
+            ));
+        }
+
+        let envelope = read_envelope(path)?;
+        let kdf_params = KdfParams {
+            m_cost: envelope.argon2_m_cost,
+            t_cost: envelope.argon2_t_cost,
+            p_cost: envelope.argon2_p_cost,
+        };
+
+        let recovery_key_bytes = parse_recovery_key(recovery_key)?;
+        let recovery_salt =
+            decode_fixed_hex::<SALT_LEN>(&envelope.recovery_salt_hex, "recovery_salt")?;
+        let recovery_kek = derive_kek(&*recovery_key_bytes, &recovery_salt, kdf_params)?;
+
+        let recovery_nonce = decode_fixed_hex::<NONCE_LEN>(
+            &envelope.recovery_wrapped_dek_nonce_hex,
+            "recovery_wrapped_dek_nonce",
+        )?;
+        let recovery_ct = decode_hex_vec(
+            &envelope.recovery_wrapped_dek_ct_hex,
+            "recovery_wrapped_dek_ct",
+        )?;
+
+        let db_key = unwrap_key(&recovery_kek, &recovery_nonce, &recovery_ct, AAD_RECOVERY_DEK)?;
+        let records = decrypt_payload(&db_key, &envelope.payload_nonce_hex, &envelope.payload_ct_hex)?;
+
+        // Re-wrap DB_KEY under the new master password with a fresh salt and nonce.
+        let new_master_salt = random_bytes::<SALT_LEN>();
+        let new_master_kek =
+            derive_kek(new_master_password.as_bytes(), &new_master_salt, kdf_params)?;
+        let (new_master_nonce, new_master_ct) =
+            wrap_key(&new_master_kek, &db_key, AAD_MASTER_DEK)?;
+
+        let header = EnvelopeHeader {
+            argon2_salt_hex: hex::encode(new_master_salt),
+            kdf_params,
+            master_wrapped_dek_nonce_hex: hex::encode(new_master_nonce),
+            master_wrapped_dek_ct_hex: hex::encode(new_master_ct),
+            recovery_salt_hex: envelope.recovery_salt_hex,
+            recovery_wrapped_dek_nonce_hex: envelope.recovery_wrapped_dek_nonce_hex,
+            recovery_wrapped_dek_ct_hex: envelope.recovery_wrapped_dek_ct_hex,
+        };
+
+        let keystore = Self {
+            path: path.to_path_buf(),
+            header,
+            db_key,
+            records,
+            unlocked: true,
+        };
+
+        keystore.save()?;
+        Ok(keystore)
+    }
+
+    /// Returns `true` if the keystore is currently unlocked.
+    pub fn is_unlocked(&self) -> bool {
+        self.unlocked
+    }
+
+    /// Returns the filesystem path of this keystore.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Locks the keystore, zeroizing the in-memory `DB_KEY` and all stored `key_hex` values.
+    pub fn lock(&mut self) {
+        self.db_key.zeroize();
+        for record in self.records.values_mut() {
+            record.key_hex.zeroize();
+        }
+        self.records.clear();
+        self.unlocked = false;
+    }
+
+    /// Generates a new UUID and random 256-bit key, stores the record in memory without
+    /// persisting to disk, and returns `(id, key)`.
+    ///
+    /// Call [`Self::save`] after batching mutations to durably persist them.
+    pub fn generate_key_unsaved(
+        &mut self,
+        kind: KeyEntryKind,
+        algorithm: &str,
+        original_name: impl Into<String>,
+        original_rel_path: Option<String>,
+        parent_id: Option<Uuid>,
+    ) -> Result<(Uuid, Zeroizing<[u8; KEY_LEN]>)> {
+        self.ensure_unlocked()?;
+
+        let id = Uuid::new_v4();
+        let key = random_key_32();
+        let record = KeyRecord {
+            id,
+            kind,
+            algorithm: algorithm.to_string(),
+            original_name: original_name.into(),
+            original_rel_path,
+            key_hex: hex::encode(*key),
+            nonce_hex: String::new(),
+            plaintext_sha256: String::new(),
+            created_at: Utc::now(),
+            parent_id,
+            vault_path: None,
+            children: Vec::new(),
+        };
+
+        self.records.insert(id, record);
+        Ok((id, key))
+    }
+
+    /// Generates a new UUID and random 256-bit key, stores the record, persists to disk,
+    /// and returns `(id, key)`.
+    pub fn generate_and_store_key(
+        &mut self,
+        kind: KeyEntryKind,
+        algorithm: &str,
+        original_name: impl Into<String>,
+        original_rel_path: Option<String>,
+        parent_id: Option<Uuid>,
+    ) -> Result<(Uuid, Zeroizing<[u8; KEY_LEN]>)> {
+        let (id, key) = self.generate_key_unsaved(
+            kind,
+            algorithm,
+            original_name,
+            original_rel_path,
+            parent_id,
+        )?;
+        if let Err(e) = self.save() {
+            if let Some(mut removed) = self.records.remove(&id) {
+                removed.key_hex.zeroize();
+            }
+            return Err(e);
+        }
+
+        Ok((id, key))
+    }
+
+    /// Updates metadata for an existing key record in memory without persisting to disk.
+    ///
+    /// Call [`Self::save`] after batching mutations to durably persist them.
+    pub fn update_record_unsaved(
+        &mut self,
+        id: Uuid,
+        nonce_hex: String,
+        plaintext_sha256: String,
+        vault_path: Option<String>,
+        children: Vec<Uuid>,
+    ) -> Result<()> {
+        self.ensure_unlocked()?;
+
+        let record = self
+            .records
+            .get_mut(&id)
+            .ok_or_else(|| FfenError::KeyNotFound(id.to_string()))?;
+
+        record.nonce_hex = nonce_hex;
+        record.plaintext_sha256 = plaintext_sha256;
+        record.vault_path = vault_path;
+        record.children = children;
+        Ok(())
+    }
+
+    /// Updates metadata for an existing key record and persists the keystore to disk.
+    pub fn update_record(
+        &mut self,
+        id: Uuid,
+        nonce_hex: String,
+        plaintext_sha256: String,
+        vault_path: Option<String>,
+        children: Vec<Uuid>,
+    ) -> Result<()> {
+        self.update_record_unsaved(id, nonce_hex, plaintext_sha256, vault_path, children)?;
+        self.save()
+    }
+
+    /// Reserves capacity in the in-memory records map before a bulk key-generation batch.
+    pub(crate) fn reserve_records(&mut self, additional: usize) {
+        self.records.reserve(additional);
+    }
+
+    /// Removes and zeroizes in-memory records that were never persisted (e.g. on cancellation
+    /// before `save()`).
+    pub(crate) fn remove_records_unsaved(&mut self, ids: &[Uuid]) {
+        for id in ids {
+            if let Some(mut removed) = self.records.remove(id) {
+                removed.key_hex.zeroize();
+            }
+        }
+    }
+
+    /// Retrieves the raw 256-bit key for `id` wrapped in [`Zeroizing`].
+    pub fn get_key(&self, id: Uuid) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        self.ensure_unlocked()?;
+
+        let record = self
+            .records
+            .get(&id)
+            .ok_or_else(|| FfenError::KeyNotFound(id.to_string()))?;
+
+        let raw = decode_fixed_hex::<KEY_LEN>(&record.key_hex, "record.key_hex")?;
+        Ok(Zeroizing::new(raw))
+    }
+
+    /// Retrieves a reference to the [`KeyRecord`] for `id`.
+    pub fn get_record(&self, id: Uuid) -> Result<&KeyRecord> {
+        self.ensure_unlocked()?;
+
+        self.records
+            .get(&id)
+            .ok_or_else(|| FfenError::KeyNotFound(id.to_string()))
+    }
+
+    /// Lists top-level vaults (`OuterWrapper` or `Folder` with `parent_id.is_none()`),
+    /// sorted newest first, without exposing raw key material.
+    pub fn list_vaults(&self) -> Result<Vec<VaultSummary>> {
+        self.ensure_unlocked()?;
+
+        let mut vaults: Vec<VaultSummary> = self
+            .records
+            .values()
+            .filter(|r| {
+                r.parent_id.is_none()
+                    && matches!(r.kind, KeyEntryKind::OuterWrapper | KeyEntryKind::Folder)
+            })
+            .map(|r| VaultSummary {
+                id: r.id,
+                kind: r.kind,
+                algorithm: r.algorithm.clone(),
+                original_name: r.original_name.clone(),
+                vault_path: r.vault_path.clone(),
+                created_at: r.created_at,
+                child_count: r.children.len(),
+            })
+            .collect();
+
+        vaults.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(vaults)
+    }
+
+    /// Changes the master password protecting this keystore.
+    ///
+    /// Verifies `current_password` against the stored master-wrapped DEK, then re-wraps `DB_KEY`
+    /// under `new_password` using a fresh random salt and nonce while preserving the recovery slot
+    /// and all stored records.
+    pub fn change_master_password(
+        &mut self,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<()> {
+        self.ensure_unlocked()?;
+
+        if new_password.is_empty() {
+            return Err(FfenError::Keystore(
+                "New master password must not be empty".to_string(),
+            ));
+        }
+
+        let current_salt =
+            decode_fixed_hex::<SALT_LEN>(&self.header.argon2_salt_hex, "argon2_salt")?;
+        let current_kek = derive_kek(
+            current_password.as_bytes(),
+            &current_salt,
+            self.header.kdf_params,
+        )?;
+        let current_nonce = decode_fixed_hex::<NONCE_LEN>(
+            &self.header.master_wrapped_dek_nonce_hex,
+            "master_wrapped_dek_nonce",
+        )?;
+        let current_ct = decode_hex_vec(
+            &self.header.master_wrapped_dek_ct_hex,
+            "master_wrapped_dek_ct",
+        )?;
+
+        let unwrapped_db_key =
+            unwrap_key(&current_kek, &current_nonce, &current_ct, AAD_MASTER_DEK)?;
+        if *unwrapped_db_key != *self.db_key {
+            return Err(FfenError::AuthenticationFailed);
+        }
+
+        let new_salt = random_bytes::<SALT_LEN>();
+        let new_kek = derive_kek(new_password.as_bytes(), &new_salt, self.header.kdf_params)?;
+        let (new_nonce, new_ct) = wrap_key(&new_kek, &self.db_key, AAD_MASTER_DEK)?;
+
+        let prev_header = self.header.clone();
+        self.header.argon2_salt_hex = hex::encode(new_salt);
+        self.header.master_wrapped_dek_nonce_hex = hex::encode(new_nonce);
+        self.header.master_wrapped_dek_ct_hex = hex::encode(new_ct);
+
+        if let Err(e) = self.save() {
+            self.header = prev_header;
+            return Err(e);
+        }
+
+        Ok(())
+    }
+
+    /// Updates the stored `vault_path` for an existing record and persists the keystore to disk.
+    pub fn update_vault_path(&mut self, id: Uuid, new_path: String) -> Result<()> {
+        self.ensure_unlocked()?;
+
+        let prev_path = {
+            let record = self
+                .records
+                .get_mut(&id)
+                .ok_or_else(|| FfenError::KeyNotFound(id.to_string()))?;
+            record.vault_path.replace(new_path)
+        };
+
+        if let Err(e) = self.save() {
+            if let Some(record) = self.records.get_mut(&id) {
+                record.vault_path = prev_path;
+            }
+            return Err(e);
+        }
+
+        Ok(())
+    }
+
+    /// Recursively removes `id` and all of its descendant records (via both `children` and
+    /// `parent_id` links), zeroizes their key material, saves atomically, and returns the
+    /// number of records removed.
+    pub fn delete_vault_record(&mut self, id: Uuid) -> Result<usize> {
+        self.ensure_unlocked()?;
+
+        if !self.records.contains_key(&id) {
+            return Err(FfenError::KeyNotFound(id.to_string()));
+        }
+
+        let mut parent_to_children: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+        for (&rec_id, rec) in &self.records {
+            if let Some(pid) = rec.parent_id {
+                parent_to_children.entry(pid).or_default().push(rec_id);
+            }
+        }
+
+        let mut to_remove = HashSet::new();
+        let mut queue = VecDeque::new();
+        to_remove.insert(id);
+        queue.push_back(id);
+
+        while let Some(current_id) = queue.pop_front() {
+            if let Some(rec) = self.records.get(&current_id) {
+                for &child_id in &rec.children {
+                    if to_remove.insert(child_id) {
+                        queue.push_back(child_id);
+                    }
+                }
+            }
+            if let Some(linked) = parent_to_children.get(&current_id) {
+                for &rec_id in linked {
+                    if to_remove.insert(rec_id) {
+                        queue.push_back(rec_id);
+                    }
+                }
+            }
+        }
+
+        let mut removed_count = 0usize;
+        for rem_id in &to_remove {
+            if let Some(mut removed) = self.records.remove(rem_id) {
+                removed.key_hex.zeroize();
+                removed_count += 1;
+            }
+        }
+
+        for rec in self.records.values_mut() {
+            rec.children.retain(|child_id| !to_remove.contains(child_id));
+        }
+
+        self.save()?;
+        Ok(removed_count)
+    }
+
+    /// Exports an encrypted backup copy of this keystore atomically to `dest`.
+    pub fn export_backup(&self, dest: &Path) -> Result<()> {
+        self.ensure_unlocked()?;
+        let envelope_bytes = self.build_envelope_bytes()?;
+        atomic_write(dest, &envelope_bytes)
+    }
+
+    /// Validates that `src` is a well-formed `FFEN_KEYSTORE_V1` envelope and atomically
+    /// copies its raw encrypted bytes to `dest`.
+    pub fn import_backup(src: &Path, dest: &Path) -> Result<()> {
+        let _envelope = read_envelope(src)?;
+        let raw_bytes = fs::read(src)?;
+        atomic_write(dest, &raw_bytes)
+    }
+
+    /// Returns the number of key records currently loaded in memory (0 when locked).
+    pub fn record_count(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Encrypts the current records map with `DB_KEY` and writes the keystore envelope
+    /// atomically to disk.
+    pub fn save(&self) -> Result<()> {
+        self.ensure_unlocked()?;
+        let envelope_bytes = self.build_envelope_bytes()?;
+        atomic_write(&self.path, &envelope_bytes)
+    }
+
+    fn build_envelope_bytes(&self) -> Result<Vec<u8>> {
+        let plaintext = Zeroizing::new(serde_json::to_vec(&self.records)?);
+        let payload_nonce = random_bytes::<NONCE_LEN>();
+        let cipher = Aes256Gcm::new_from_slice(&*self.db_key)
+            .map_err(|e| FfenError::Crypto(e.to_string()))?;
+        let payload_ct = cipher
+            .encrypt(
+                Nonce::from_slice(&payload_nonce),
+                Payload {
+                    msg: plaintext.as_slice(),
+                    aad: AAD_PAYLOAD,
+                },
+            )
+            .map_err(|e| FfenError::Crypto(format!("Failed to encrypt keystore payload: {e}")))?;
+
+        let envelope = KeystoreEnvelope {
+            magic: KEYSTORE_MAGIC.to_string(),
+            argon2_salt_hex: self.header.argon2_salt_hex.clone(),
+            argon2_m_cost: self.header.kdf_params.m_cost,
+            argon2_t_cost: self.header.kdf_params.t_cost,
+            argon2_p_cost: self.header.kdf_params.p_cost,
+            master_wrapped_dek_nonce_hex: self.header.master_wrapped_dek_nonce_hex.clone(),
+            master_wrapped_dek_ct_hex: self.header.master_wrapped_dek_ct_hex.clone(),
+            recovery_salt_hex: self.header.recovery_salt_hex.clone(),
+            recovery_wrapped_dek_nonce_hex: self.header.recovery_wrapped_dek_nonce_hex.clone(),
+            recovery_wrapped_dek_ct_hex: self.header.recovery_wrapped_dek_ct_hex.clone(),
+            payload_nonce_hex: hex::encode(payload_nonce),
+            payload_ct_hex: hex::encode(payload_ct),
+        };
+
+        Ok(serde_json::to_vec_pretty(&envelope)?)
+    }
+
+    fn ensure_unlocked(&self) -> Result<()> {
+        if self.unlocked {
+            Ok(())
+        } else {
+            Err(FfenError::KeystoreLocked)
+        }
+    }
+}
+
+impl Drop for Keystore {
+    fn drop(&mut self) {
+        self.lock();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal cryptographic and I/O helpers
+// ---------------------------------------------------------------------------
+
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut buf = [0u8; N];
+    OsRng.fill_bytes(&mut buf);
+    buf
+}
+
+fn random_key_32() -> Zeroizing<[u8; KEY_LEN]> {
+    Zeroizing::new(random_bytes::<KEY_LEN>())
+}
+
+fn derive_kek(
+    secret: &[u8],
+    salt: &[u8; SALT_LEN],
+    kdf_params: KdfParams,
+) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    let params = Params::new(
+        kdf_params.m_cost,
+        kdf_params.t_cost,
+        kdf_params.p_cost,
+        Some(KEY_LEN),
+    )
+    .map_err(|e| FfenError::Kdf(format!("Invalid Argon2id parameters: {e}")))?;
+
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut kek = Zeroizing::new([0u8; KEY_LEN]);
+    argon2
+        .hash_password_into(secret, salt, &mut *kek)
+        .map_err(|e| FfenError::Kdf(format!("Argon2id derivation failed: {e}")))?;
+    Ok(kek)
+}
+
+fn wrap_key(
+    kek: &[u8; KEY_LEN],
+    dek: &[u8; KEY_LEN],
+    aad: &[u8],
+) -> Result<([u8; NONCE_LEN], Vec<u8>)> {
+    let nonce = random_bytes::<NONCE_LEN>();
+    let cipher = Aes256Gcm::new_from_slice(kek).map_err(|e| FfenError::Crypto(e.to_string()))?;
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: dek.as_slice(),
+                aad,
+            },
+        )
+        .map_err(|e| FfenError::Crypto(format!("Key wrap failed: {e}")))?;
+    Ok((nonce, ct))
+}
+
+fn unwrap_key(
+    kek: &[u8; KEY_LEN],
+    nonce: &[u8; NONCE_LEN],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    let cipher = Aes256Gcm::new_from_slice(kek).map_err(|e| FfenError::Crypto(e.to_string()))?;
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            )
+            .map_err(|_| FfenError::AuthenticationFailed)?,
+    );
+
+    if plaintext.len() != KEY_LEN {
+        return Err(FfenError::InvalidFormat(format!(
+            "Unwrapped DEK has unexpected length: {}",
+            plaintext.len()
+        )));
+    }
+
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    key.copy_from_slice(&plaintext);
+    Ok(key)
+}
+
+fn decrypt_payload(
+    db_key: &[u8; KEY_LEN],
+    nonce_hex: &str,
+    ct_hex: &str,
+) -> Result<HashMap<Uuid, KeyRecord>> {
+    let nonce = decode_fixed_hex::<NONCE_LEN>(nonce_hex, "payload_nonce")?;
+    let ct = decode_hex_vec(ct_hex, "payload_ct")?;
+
+    let cipher =
+        Aes256Gcm::new_from_slice(db_key).map_err(|e| FfenError::Crypto(e.to_string()))?;
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: ct.as_slice(),
+                    aad: AAD_PAYLOAD,
+                },
+            )
+            .map_err(|_| FfenError::AuthenticationFailed)?,
+    );
+
+    let records: HashMap<Uuid, KeyRecord> = serde_json::from_slice(&plaintext)?;
+    Ok(records)
+}
+
+fn read_envelope(path: &Path) -> Result<KeystoreEnvelope> {
+    let bytes = fs::read(path)?;
+    let envelope: KeystoreEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
+        FfenError::InvalidFormat(format!("Failed to parse keystore envelope: {e}"))
+    })?;
+
+    if envelope.magic != KEYSTORE_MAGIC {
+        return Err(FfenError::InvalidFormat(format!(
+            "Unexpected keystore magic: {}",
+            envelope.magic
+        )));
+    }
+
+    Ok(envelope)
+}
+
+fn format_recovery_key(bytes: &[u8; KEY_LEN]) -> String {
+    let upper = hex::encode_upper(bytes);
+    let mut formatted = String::with_capacity(71);
+    for (i, chunk) in upper.as_bytes().chunks(8).enumerate() {
+        if i > 0 {
+            formatted.push('-');
+        }
+        // hex::encode_upper guarantees valid ASCII.
+        formatted.push_str(std::str::from_utf8(chunk).expect("hex output is ASCII"));
+    }
+    formatted
+}
+
+fn parse_recovery_key(input: &str) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    let cleaned: Zeroizing<String> = Zeroizing::new(
+        input
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+            .collect(),
+    );
+
+    if cleaned.len() != KEY_LEN * 2 {
+        return Err(FfenError::AuthenticationFailed);
+    }
+
+    let decoded =
+        Zeroizing::new(hex::decode(cleaned.as_str()).map_err(|_| FfenError::AuthenticationFailed)?);
+
+    let mut out = Zeroizing::new([0u8; KEY_LEN]);
+    out.copy_from_slice(&decoded);
+    Ok(out)
+}
+
+fn decode_fixed_hex<const N: usize>(s: &str, field: &str) -> Result<[u8; N]> {
+    let bytes = decode_hex_vec(s, field)?;
+    if bytes.len() != N {
+        return Err(FfenError::InvalidFormat(format!(
+            "Field '{field}' expected {N} bytes, got {}",
+            bytes.len()
+        )));
+    }
+    let mut out = [0u8; N];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+fn decode_hex_vec(s: &str, field: &str) -> Result<Vec<u8>> {
+    hex::decode(s).map_err(|e| {
+        FfenError::InvalidFormat(format!("Invalid hex in field '{field}': {e}"))
+    })
+}
+
+fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("keystore"),
+        Uuid::new_v4()
+    );
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    let write_res = (|| -> Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(FfenError::Io(e));
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("ffen_ks_{prefix}_{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn db_path(&self) -> PathBuf {
+            self.0.join("keystore.ffen.db")
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn initialize_unlock_and_wrong_password() {
+        let tmp = TempDirGuard::new("init_unlock");
+        let db_path = tmp.db_path();
+        assert!(!Keystore::exists(&db_path));
+
+        let (ks, recovery_key) = Keystore::initialize_with_params(
+            &db_path,
+            "correct-horse-battery-staple",
+            KdfParams::fast_for_test(),
+        )
+        .expect("initialize keystore");
+
+        assert!(Keystore::exists(&db_path));
+        assert!(ks.is_unlocked());
+        assert_eq!(ks.path(), db_path.as_path());
+        assert_eq!(ks.record_count(), 0);
+
+        // Verify recovery key format: 8 groups of 8 uppercase hex chars separated by '-'.
+        let parts: Vec<&str> = recovery_key.split('-').collect();
+        assert_eq!(parts.len(), 8);
+        for part in parts {
+            assert_eq!(part.len(), 8);
+            assert!(part.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+        }
+
+        drop(ks);
+
+        // Correct password unlocks cleanly.
+        let unlocked = Keystore::unlock(&db_path, "correct-horse-battery-staple")
+            .expect("unlock with correct password");
+        assert!(unlocked.is_unlocked());
+        assert_eq!(unlocked.record_count(), 0);
+
+        // Wrong password fails with AuthenticationFailed.
+        let err = Keystore::unlock(&db_path, "wrong-password")
+            .err()
+            .expect("wrong password must fail");
+        assert!(
+            matches!(err, FfenError::AuthenticationFailed),
+            "expected AuthenticationFailed, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn generate_update_retrieve_and_persist_records() {
+        let tmp = TempDirGuard::new("persist");
+        let db_path = tmp.db_path();
+
+        let (mut ks, _) =
+            Keystore::initialize_with_params(&db_path, "master-pass", KdfParams::fast_for_test())
+                .expect("init");
+
+        let (outer_id, outer_key) = ks
+            .generate_and_store_key(
+                KeyEntryKind::OuterWrapper,
+                "XChaCha20-Poly1305",
+                "secret_folder",
+                None,
+                None,
+            )
+            .expect("store outer wrapper key");
+
+        let (folder_id, folder_key) = ks
+            .generate_and_store_key(
+                KeyEntryKind::Folder,
+                "AES-256-GCM",
+                "secret_folder",
+                None,
+                Some(outer_id),
+            )
+            .expect("store folder key");
+
+        let (file_id, file_key) = ks
+            .generate_and_store_key(
+                KeyEntryKind::File,
+                "AES-256-GCM",
+                "report.pdf",
+                Some("docs/report.pdf".to_string()),
+                Some(folder_id),
+            )
+            .expect("store file key");
+
+        ks.update_record(
+            outer_id,
+            "aabbccddeeff00112233445566778899aabbccddeeff0011".to_string(),
+            "deadbeef".to_string(),
+            Some("/vaults/secret_folder.ffen".to_string()),
+            vec![folder_id],
+        )
+        .expect("update outer record");
+
+        ks.update_record(
+            folder_id,
+            "00112233445566778899aabb".to_string(),
+            "cafebabe".to_string(),
+            None,
+            vec![file_id],
+        )
+        .expect("update folder record");
+
+        assert_eq!(ks.record_count(), 3);
+        assert_eq!(*ks.get_key(outer_id).unwrap(), *outer_key);
+        assert_eq!(*ks.get_key(folder_id).unwrap(), *folder_key);
+        assert_eq!(*ks.get_key(file_id).unwrap(), *file_key);
+
+        // Reload from disk and verify everything persisted.
+        drop(ks);
+        let reloaded = Keystore::unlock(&db_path, "master-pass").expect("reload");
+        assert_eq!(reloaded.record_count(), 3);
+        assert_eq!(*reloaded.get_key(outer_id).unwrap(), *outer_key);
+        assert_eq!(*reloaded.get_key(folder_id).unwrap(), *folder_key);
+        assert_eq!(*reloaded.get_key(file_id).unwrap(), *file_key);
+
+        let outer_rec = reloaded.get_record(outer_id).unwrap();
+        assert_eq!(outer_rec.original_name, "secret_folder");
+        assert_eq!(
+            outer_rec.vault_path.as_deref(),
+            Some("/vaults/secret_folder.ffen")
+        );
+        assert_eq!(outer_rec.children, vec![folder_id]);
+        assert_eq!(outer_rec.plaintext_sha256, "deadbeef");
+
+        let file_rec = reloaded.get_record(file_id).unwrap();
+        assert_eq!(file_rec.original_rel_path.as_deref(), Some("docs/report.pdf"));
+        assert_eq!(file_rec.parent_id, Some(folder_id));
+
+        // Only top-level vaults (parent_id == None, OuterWrapper or Folder) are listed.
+        let vaults = reloaded.list_vaults().unwrap();
+        assert_eq!(vaults.len(), 1);
+        assert_eq!(vaults[0].id, outer_id);
+        assert_eq!(vaults[0].kind, KeyEntryKind::OuterWrapper);
+        assert_eq!(vaults[0].child_count, 1);
+    }
+
+    #[test]
+    fn lock_zeroizes_and_blocks_operations() {
+        let tmp = TempDirGuard::new("lock");
+        let db_path = tmp.db_path();
+
+        let (mut ks, _) =
+            Keystore::initialize_with_params(&db_path, "secret", KdfParams::fast_for_test())
+                .expect("init");
+        let (id, _) = ks
+            .generate_and_store_key(KeyEntryKind::File, "AES-256-GCM", "a.txt", None, None)
+            .expect("store");
+
+        assert!(ks.is_unlocked());
+        assert_eq!(ks.record_count(), 1);
+
+        ks.lock();
+
+        assert!(!ks.is_unlocked());
+        assert_eq!(ks.record_count(), 0);
+        assert_eq!(*ks.db_key, [0u8; KEY_LEN]);
+
+        assert!(matches!(ks.get_key(id), Err(FfenError::KeystoreLocked)));
+        assert!(matches!(ks.get_record(id), Err(FfenError::KeystoreLocked)));
+        assert!(matches!(ks.list_vaults(), Err(FfenError::KeystoreLocked)));
+        assert!(matches!(ks.save(), Err(FfenError::KeystoreLocked)));
+        assert!(matches!(
+            ks.generate_and_store_key(KeyEntryKind::File, "AES-256-GCM", "b.txt", None, None),
+            Err(FfenError::KeystoreLocked)
+        ));
+        assert!(matches!(
+            ks.update_record(id, String::new(), String::new(), None, Vec::new()),
+            Err(FfenError::KeystoreLocked)
+        ));
+    }
+
+    #[test]
+    fn recovery_key_resets_master_password_and_preserves_keys() {
+        let tmp = TempDirGuard::new("recovery");
+        let db_path = tmp.db_path();
+
+        let (mut ks, recovery_key) =
+            Keystore::initialize_with_params(&db_path, "old-password", KdfParams::fast_for_test())
+                .expect("init");
+
+        let (id1, key1) = ks
+            .generate_and_store_key(
+                KeyEntryKind::Folder,
+                "AES-256-GCM",
+                "single_file_vault",
+                None,
+                None,
+            )
+            .expect("store key 1");
+        let (id2, key2) = ks
+            .generate_and_store_key(
+                KeyEntryKind::File,
+                "AES-256-GCM",
+                "photo.png",
+                Some("photo.png".to_string()),
+                Some(id1),
+            )
+            .expect("store key 2");
+        drop(ks);
+
+        // Wrong recovery key must fail.
+        let bad_err = Keystore::unlock_with_recovery_key(
+            &db_path,
+            "00000000-00000000-00000000-00000000-00000000-00000000-00000000-00000000",
+            "new-password",
+        )
+        .err()
+        .expect("wrong recovery key must fail");
+        assert!(matches!(bad_err, FfenError::AuthenticationFailed));
+
+        // Valid recovery key (also test lowercase tolerance) unlocks and rotates master password.
+        let recovered = Keystore::unlock_with_recovery_key(
+            &db_path,
+            &recovery_key.to_lowercase(),
+            "new-strong-password",
+        )
+        .expect("unlock with recovery key");
+
+        assert!(recovered.is_unlocked());
+        assert_eq!(recovered.record_count(), 2);
+        assert_eq!(*recovered.get_key(id1).unwrap(), *key1);
+        assert_eq!(*recovered.get_key(id2).unwrap(), *key2);
+        drop(recovered);
+
+        // Old password must no longer work.
+        let old_err = Keystore::unlock(&db_path, "old-password")
+            .err()
+            .expect("old password must fail");
+        assert!(matches!(old_err, FfenError::AuthenticationFailed));
+
+        // New password must unlock and preserve all keys.
+        let unlocked =
+            Keystore::unlock(&db_path, "new-strong-password").expect("unlock with new password");
+        assert_eq!(unlocked.record_count(), 2);
+        assert_eq!(*unlocked.get_key(id1).unwrap(), *key1);
+        assert_eq!(*unlocked.get_key(id2).unwrap(), *key2);
+    }
+
+    #[test]
+    fn change_master_password_success_and_wrong_current_password() {
+        let tmp = TempDirGuard::new("change_pw");
+        let db_path = tmp.db_path();
+
+        let (mut ks, recovery_key) =
+            Keystore::initialize_with_params(&db_path, "initial-pass", KdfParams::fast_for_test())
+                .expect("init");
+        let (rec_id, rec_key) = ks
+            .generate_and_store_key(
+                KeyEntryKind::Folder,
+                "AES-256-GCM",
+                "important_docs",
+                None,
+                None,
+            )
+            .expect("store key");
+
+        // Wrong current password must fail with AuthenticationFailed.
+        let wrong_err = ks
+            .change_master_password("wrong-current-pass", "updated-pass")
+            .expect_err("wrong current password must fail");
+        assert!(matches!(wrong_err, FfenError::AuthenticationFailed));
+
+        // Empty new password must fail.
+        let empty_err = ks
+            .change_master_password("initial-pass", "")
+            .expect_err("empty new password must fail");
+        assert!(matches!(empty_err, FfenError::Keystore(_)));
+
+        // Valid password change succeeds.
+        ks.change_master_password("initial-pass", "rotated-pass")
+            .expect("change master password");
+        drop(ks);
+
+        // Old password no longer works.
+        assert!(matches!(
+            Keystore::unlock(&db_path, "initial-pass"),
+            Err(FfenError::AuthenticationFailed)
+        ));
+
+        // New password unlocks and preserves all records.
+        let unlocked = Keystore::unlock(&db_path, "rotated-pass").expect("unlock with new pass");
+        assert_eq!(unlocked.record_count(), 1);
+        assert_eq!(*unlocked.get_key(rec_id).unwrap(), *rec_key);
+        drop(unlocked);
+
+        // Recovery slot is preserved and still works.
+        let recovered =
+            Keystore::unlock_with_recovery_key(&db_path, &recovery_key, "after-recovery-pass")
+                .expect("recovery key should still work");
+        assert_eq!(*recovered.get_key(rec_id).unwrap(), *rec_key);
+    }
+
+    #[test]
+    fn update_vault_path_persists_and_rejects_missing_id() {
+        let tmp = TempDirGuard::new("update_path");
+        let db_path = tmp.db_path();
+
+        let (mut ks, _) =
+            Keystore::initialize_with_params(&db_path, "pass", KdfParams::fast_for_test())
+                .expect("init");
+        let (vault_id, _) = ks
+            .generate_and_store_key(
+                KeyEntryKind::OuterWrapper,
+                "XChaCha20-Poly1305",
+                "archive",
+                None,
+                None,
+            )
+            .expect("store key");
+
+        // Missing ID returns KeyNotFound.
+        let missing_id = Uuid::new_v4();
+        assert!(matches!(
+            ks.update_vault_path(missing_id, "/new/path.ffen".to_string()),
+            Err(FfenError::KeyNotFound(_))
+        ));
+
+        // Valid update persists across reload.
+        ks.update_vault_path(vault_id, "/moved/archive.ffen".to_string())
+            .expect("update vault path");
+        assert_eq!(
+            ks.get_record(vault_id).unwrap().vault_path.as_deref(),
+            Some("/moved/archive.ffen")
+        );
+        drop(ks);
+
+        let reloaded = Keystore::unlock(&db_path, "pass").expect("reload");
+        assert_eq!(
+            reloaded.get_record(vault_id).unwrap().vault_path.as_deref(),
+            Some("/moved/archive.ffen")
+        );
+    }
+
+    #[test]
+    fn delete_vault_record_cascades_children_and_persists() {
+        let tmp = TempDirGuard::new("delete_cascade");
+        let db_path = tmp.db_path();
+
+        let (mut ks, _) =
+            Keystore::initialize_with_params(&db_path, "pass", KdfParams::fast_for_test())
+                .expect("init");
+
+        // Build hierarchy: outer -> folder -> (file1 via children, file2 via parent_id only).
+        let (outer_id, _) = ks
+            .generate_and_store_key(
+                KeyEntryKind::OuterWrapper,
+                "XChaCha20-Poly1305",
+                "proj",
+                None,
+                None,
+            )
+            .expect("outer");
+        let (folder_id, _) = ks
+            .generate_and_store_key(
+                KeyEntryKind::Folder,
+                "AES-256-GCM",
+                "proj",
+                None,
+                Some(outer_id),
+            )
+            .expect("folder");
+        let (file1_id, _) = ks
+            .generate_and_store_key(
+                KeyEntryKind::File,
+                "AES-256-GCM",
+                "a.txt",
+                Some("a.txt".to_string()),
+                Some(folder_id),
+            )
+            .expect("file1");
+        let (file2_id, _) = ks
+            .generate_and_store_key(
+                KeyEntryKind::File,
+                "AES-256-GCM",
+                "b.txt",
+                Some("b.txt".to_string()),
+                Some(folder_id),
+            )
+            .expect("file2");
+        // Unrelated vault that must remain untouched.
+        let (other_id, other_key) = ks
+            .generate_and_store_key(
+                KeyEntryKind::Folder,
+                "AES-256-GCM",
+                "keep_me",
+                None,
+                None,
+            )
+            .expect("other");
+
+        ks.update_record(outer_id, String::new(), String::new(), None, vec![folder_id])
+            .expect("link outer -> folder");
+        // Only put file1 in folder.children; file2 is linked solely via parent_id.
+        ks.update_record(folder_id, String::new(), String::new(), None, vec![file1_id])
+            .expect("link folder -> file1");
+
+        assert_eq!(ks.record_count(), 5);
+
+        // Missing ID returns KeyNotFound.
+        assert!(matches!(
+            ks.delete_vault_record(Uuid::new_v4()),
+            Err(FfenError::KeyNotFound(_))
+        ));
+
+        let removed = ks
+            .delete_vault_record(outer_id)
+            .expect("delete vault record");
+        assert_eq!(removed, 4);
+        assert_eq!(ks.record_count(), 1);
+        assert!(matches!(ks.get_record(outer_id), Err(FfenError::KeyNotFound(_))));
+        assert!(matches!(ks.get_record(folder_id), Err(FfenError::KeyNotFound(_))));
+        assert!(matches!(ks.get_record(file1_id), Err(FfenError::KeyNotFound(_))));
+        assert!(matches!(ks.get_record(file2_id), Err(FfenError::KeyNotFound(_))));
+        assert_eq!(*ks.get_key(other_id).unwrap(), *other_key);
+        drop(ks);
+
+        // Verify deletion persisted to disk.
+        let reloaded = Keystore::unlock(&db_path, "pass").expect("reload");
+        assert_eq!(reloaded.record_count(), 1);
+        assert_eq!(*reloaded.get_key(other_id).unwrap(), *other_key);
+    }
+
+    #[test]
+    fn export_and_import_backup_valid_and_invalid() {
+        let tmp = TempDirGuard::new("backup");
+        let db_path = tmp.db_path();
+        let backup_path = tmp.0.join("exported.ffen.db");
+        let restored_path = tmp.0.join("restored.ffen.db");
+
+        let (mut ks, _) =
+            Keystore::initialize_with_params(&db_path, "backup-pass", KdfParams::fast_for_test())
+                .expect("init");
+        let (rec_id, rec_key) = ks
+            .generate_and_store_key(
+                KeyEntryKind::Folder,
+                "AES-256-GCM",
+                "vault_data",
+                None,
+                None,
+            )
+            .expect("store key");
+
+        // Export backup and import it into a new location.
+        ks.export_backup(&backup_path).expect("export backup");
+        assert!(backup_path.is_file());
+
+        Keystore::import_backup(&backup_path, &restored_path).expect("import valid backup");
+        let restored = Keystore::unlock(&restored_path, "backup-pass").expect("unlock restored");
+        assert_eq!(restored.record_count(), 1);
+        assert_eq!(*restored.get_key(rec_id).unwrap(), *rec_key);
+        drop(restored);
+
+        // Invalid JSON file must be rejected without overwriting restored_path.
+        let bad_json_path = tmp.0.join("corrupt.db");
+        fs::write(&bad_json_path, b"not valid json at all").expect("write corrupt");
+        let err = Keystore::import_backup(&bad_json_path, &restored_path)
+            .expect_err("invalid json must be rejected");
+        assert!(matches!(err, FfenError::InvalidFormat(_)));
+
+        // Wrong magic must be rejected without overwriting restored_path.
+        let bad_magic_path = tmp.0.join("bad_magic.db");
+        let mut envelope_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&backup_path).unwrap()).unwrap();
+        envelope_json["magic"] = serde_json::Value::String("WRONG_MAGIC".to_string());
+        fs::write(
+            &bad_magic_path,
+            serde_json::to_vec(&envelope_json).unwrap(),
+        )
+        .expect("write bad magic");
+        let err = Keystore::import_backup(&bad_magic_path, &restored_path)
+            .expect_err("wrong magic must be rejected");
+        assert!(matches!(err, FfenError::InvalidFormat(_)));
+
+        // Original restored keystore must still unlock intact after failed imports.
+        let still_intact =
+            Keystore::unlock(&restored_path, "backup-pass").expect("restored still intact");
+        assert_eq!(*still_intact.get_key(rec_id).unwrap(), *rec_key);
+    }
+
+    #[test]
+    fn batch_unsaved_generate_update_and_reload() {
+        let tmp = TempDirGuard::new("batch_unsaved");
+        let db_path = tmp.db_path();
+
+        let (mut ks, _) =
+            Keystore::initialize_with_params(&db_path, "batch-pass", KdfParams::fast_for_test())
+                .expect("init");
+
+        let (outer_id, outer_key) = ks
+            .generate_key_unsaved(
+                KeyEntryKind::OuterWrapper,
+                "XChaCha20-Poly1305",
+                "big_folder",
+                None,
+                None,
+            )
+            .expect("unsaved outer");
+        let (folder_id, folder_key) = ks
+            .generate_key_unsaved(
+                KeyEntryKind::Folder,
+                "AES-256-GCM",
+                "big_folder",
+                None,
+                Some(outer_id),
+            )
+            .expect("unsaved folder");
+
+        let mut file_entries = Vec::new();
+        for i in 0..50 {
+            let (fid, fkey) = ks
+                .generate_key_unsaved(
+                    KeyEntryKind::File,
+                    "AES-256-GCM",
+                    format!("file_{i}.txt"),
+                    Some(format!("sub/file_{i}.txt")),
+                    Some(folder_id),
+                )
+                .expect("unsaved file");
+            file_entries.push((fid, fkey));
+        }
+
+        // Before save(), disk should still have 0 records.
+        let before_save = Keystore::unlock(&db_path, "batch-pass").expect("unlock before save");
+        assert_eq!(before_save.record_count(), 0);
+        drop(before_save);
+
+        // Save once after generating all keys.
+        ks.save().expect("save generated keys");
+
+        let after_gen = Keystore::unlock(&db_path, "batch-pass").expect("unlock after gen");
+        assert_eq!(after_gen.record_count(), 52);
+        assert_eq!(*after_gen.get_key(outer_id).unwrap(), *outer_key);
+        assert_eq!(*after_gen.get_key(folder_id).unwrap(), *folder_key);
+        for (fid, fkey) in &file_entries {
+            assert_eq!(*after_gen.get_key(*fid).unwrap(), **fkey);
+        }
+        drop(after_gen);
+
+        // Batch metadata updates without saving per record.
+        let mut child_ids = Vec::with_capacity(file_entries.len());
+        for (i, (fid, _)) in file_entries.iter().enumerate() {
+            ks.update_record_unsaved(
+                *fid,
+                format!("nonce_{i:024}"),
+                format!("sha_{i:060}"),
+                None,
+                Vec::new(),
+            )
+            .expect("unsaved file update");
+            child_ids.push(*fid);
+        }
+        ks.update_record_unsaved(
+            folder_id,
+            "folder_nonce".to_string(),
+            "folder_sha".to_string(),
+            None,
+            child_ids.clone(),
+        )
+        .expect("unsaved folder update");
+        ks.update_record_unsaved(
+            outer_id,
+            "outer_nonce".to_string(),
+            "outer_sha".to_string(),
+            Some("/vaults/big_folder.ffen".to_string()),
+            vec![folder_id],
+        )
+        .expect("unsaved outer update");
+
+        // Missing ID returns KeyNotFound.
+        assert!(matches!(
+            ks.update_record_unsaved(Uuid::new_v4(), String::new(), String::new(), None, Vec::new()),
+            Err(FfenError::KeyNotFound(_))
+        ));
+
+        ks.save().expect("save metadata updates");
+        drop(ks);
+
+        // Reload from disk and verify every key and metadata field persisted.
+        let reloaded = Keystore::unlock(&db_path, "batch-pass").expect("reload after updates");
+        assert_eq!(reloaded.record_count(), 52);
+        let outer_rec = reloaded.get_record(outer_id).unwrap();
+        assert_eq!(outer_rec.nonce_hex, "outer_nonce");
+        assert_eq!(outer_rec.plaintext_sha256, "outer_sha");
+        assert_eq!(
+            outer_rec.vault_path.as_deref(),
+            Some("/vaults/big_folder.ffen")
+        );
+        assert_eq!(outer_rec.children, vec![folder_id]);
+
+        let folder_rec = reloaded.get_record(folder_id).unwrap();
+        assert_eq!(folder_rec.children, child_ids);
+        for (i, (fid, fkey)) in file_entries.iter().enumerate() {
+            assert_eq!(*reloaded.get_key(*fid).unwrap(), **fkey);
+            let rec = reloaded.get_record(*fid).unwrap();
+            assert_eq!(rec.nonce_hex, format!("nonce_{i:024}"));
+            assert_eq!(rec.plaintext_sha256, format!("sha_{i:060}"));
+        }
+
+        // Verify unsaved methods reject locked keystore.
+        let mut locked = reloaded;
+        locked.lock();
+        assert!(matches!(
+            locked.generate_key_unsaved(KeyEntryKind::File, "AES-256-GCM", "x.txt", None, None),
+            Err(FfenError::KeystoreLocked)
+        ));
+        assert!(matches!(
+            locked.update_record_unsaved(outer_id, String::new(), String::new(), None, Vec::new()),
+            Err(FfenError::KeystoreLocked)
+        ));
+    }
+}

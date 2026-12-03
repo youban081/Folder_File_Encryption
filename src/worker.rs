@@ -1,0 +1,1977 @@
+//! Background encryption/decryption worker and watch-folder automation thread.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime};
+
+use crossbeam_channel::{self, after, never, select, Receiver, Sender};
+use notify::event::{ModifyKind, RenameMode};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use uuid::Uuid;
+use zeroize::Zeroize;
+
+use crate::error::{FfenError, Result};
+use crate::keystore::{Keystore, VaultSummary};
+use crate::pipeline::{self, DecryptResult, EncryptOptions, EncryptResult, PipelineProgress};
+
+/// Minimum quiet period after the last filesystem event before auto-encrypting a watched item.
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// Polling interval floor used only while there are already-due pending watch items.
+const WATCH_TICK: Duration = Duration::from_millis(50);
+
+/// Minimum interval between intermediate `WorkerEvent::Progress` emissions (~20/s)
+/// to avoid channel flooding and UI repaint storms on folders with many small files.
+const PROGRESS_THROTTLE: Duration = Duration::from_millis(50);
+
+/// Cooldown window to avoid re-processing the same watched path from trailing OS events.
+const WATCH_RECENT_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// Maximum number of stability re-checks if a watched file is still being written or locked.
+const WATCH_MAX_STABILITY_RETRIES: u8 = 10;
+
+/// File extensions ignored by the watch-folder engine (lowercase, without leading dot).
+const IGNORED_EXTENSIONS: &[&str] = &["ffen", "evault", "enc", "tmp", "part", "crdownload"];
+
+/// Severity level for structured worker log messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// Commands sent from the UI/caller to the background worker thread.
+#[derive(Debug, Clone)]
+pub enum WorkerCommand {
+    InitializeKeystore {
+        path: PathBuf,
+        master_password: String,
+    },
+    UnlockKeystore {
+        path: PathBuf,
+        master_password: String,
+    },
+    RecoverKeystore {
+        path: PathBuf,
+        recovery_key: String,
+        new_master_password: String,
+    },
+    LockKeystore,
+    EncryptPaths {
+        paths: Vec<PathBuf>,
+        output_dir: PathBuf,
+        options: EncryptOptions,
+    },
+    DecryptVault {
+        vault_path: PathBuf,
+        output_dir: PathBuf,
+    },
+    RefreshVaults,
+    ChangeMasterPassword {
+        current_password: String,
+        new_password: String,
+    },
+    RelinkVault {
+        vault_id: Uuid,
+        new_path: PathBuf,
+    },
+    DeleteVaultRecord {
+        vault_id: Uuid,
+    },
+    ExportKeystoreBackup {
+        dest_path: PathBuf,
+    },
+    ImportKeystoreBackup {
+        src_path: PathBuf,
+        dest_path: PathBuf,
+    },
+    StartWatchFolder {
+        watch_dir: PathBuf,
+        output_dir: PathBuf,
+        delete_original: bool,
+    },
+    StopWatchFolder,
+    Shutdown,
+}
+
+/// Events emitted from the background worker thread to the UI/caller.
+#[derive(Debug, Clone)]
+pub enum WorkerEvent {
+    KeystoreInitialized {
+        recovery_key: String,
+        vaults: Vec<VaultSummary>,
+    },
+    Unlocked {
+        vaults: Vec<VaultSummary>,
+    },
+    Locked,
+    PasswordChanged,
+    KeystoreImported,
+    VaultList(Vec<VaultSummary>),
+    Busy {
+        active: bool,
+        label: String,
+    },
+    Progress(PipelineProgress),
+    EncryptCompleted(EncryptResult),
+    DecryptCompleted(DecryptResult),
+    WatchStatus {
+        active: bool,
+        watch_dir: Option<PathBuf>,
+        output_dir: Option<PathBuf>,
+    },
+    Log {
+        level: LogLevel,
+        message: String,
+    },
+    Error(String),
+}
+
+/// Handle to the background worker thread.
+///
+/// The [`Keystore`] instance lives strictly inside the worker thread so raw key material
+/// is never exposed to the GUI layer.
+pub struct WorkerHandle {
+    cmd_tx: Sender<WorkerCommand>,
+    evt_rx: Receiver<WorkerEvent>,
+    cancel_flag: Arc<AtomicBool>,
+    join_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl WorkerHandle {
+    /// Spawns the background worker thread.
+    ///
+    /// If `on_event` is provided, it is invoked whenever a [`WorkerEvent`] is pushed to the
+    /// event channel (e.g. to call `egui::Context::request_repaint()`).
+    pub fn spawn(on_event: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<WorkerCommand>();
+        let (evt_tx, evt_rx) = crossbeam_channel::unbounded::<WorkerEvent>();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let worker_cancel_flag = Arc::clone(&cancel_flag);
+
+        let handle = thread::Builder::new()
+            .name("ffen-worker".to_string())
+            .spawn(move || {
+                let mut state = WorkerState::new(evt_tx, on_event, worker_cancel_flag);
+                state.run(cmd_rx);
+            })
+            .expect("failed to spawn ffen-worker thread");
+
+        Self {
+            cmd_tx,
+            evt_rx,
+            cancel_flag,
+            join_handle: Mutex::new(Some(handle)),
+        }
+    }
+
+    /// Requests cooperative cancellation of the currently running encryption or decryption task.
+    pub fn request_cancel(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+    }
+
+    /// Sends a [`WorkerCommand`] to the background worker thread.
+    pub fn send(&self, cmd: WorkerCommand) -> Result<()> {
+        self.cmd_tx
+            .send(cmd)
+            .map_err(|e| FfenError::Channel(format!("Failed to send worker command: {e}")))
+    }
+
+    /// Attempts to receive the next [`WorkerEvent`] without blocking.
+    pub fn try_recv(&self) -> Option<WorkerEvent> {
+        self.evt_rx.try_recv().ok()
+    }
+
+    /// Returns a reference to the underlying [`WorkerEvent`] receiver.
+    pub fn receiver(&self) -> &Receiver<WorkerEvent> {
+        &self.evt_rx
+    }
+
+    /// Gracefully shuts down the background worker thread and waits for it to exit.
+    pub fn shutdown(&self) {
+        let join_handle = {
+            let mut guard = self
+                .join_handle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        };
+
+        if let Some(handle) = join_handle {
+            let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal worker thread state and watch-folder engine
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct EventEmitter {
+    evt_tx: Sender<WorkerEvent>,
+    on_event: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl EventEmitter {
+    fn emit(&self, event: WorkerEvent) {
+        let _ = self.evt_tx.send(event);
+        if let Some(cb) = &self.on_event {
+            cb();
+        }
+    }
+
+    fn log(&self, level: LogLevel, message: impl Into<String>) {
+        self.emit(WorkerEvent::Log {
+            level,
+            message: message.into(),
+        });
+    }
+
+    fn busy(&self, active: bool, label: impl Into<String>) {
+        self.emit(WorkerEvent::Busy {
+            active,
+            label: label.into(),
+        });
+    }
+
+    fn error(&self, message: impl Into<String>) {
+        let msg = message.into();
+        self.log(LogLevel::Error, msg.clone());
+        self.emit(WorkerEvent::Error(msg));
+    }
+
+    /// Creates a throttled progress callback (at most ~20/s, always emitting first & final updates).
+    fn progress_callback(&self) -> Arc<dyn Fn(PipelineProgress) + Send + Sync> {
+        let emitter = self.clone();
+        let last_emit = Mutex::new(None::<Instant>);
+        Arc::new(move |progress: PipelineProgress| {
+            let is_terminal = progress.total > 0 && progress.current >= progress.total;
+            let now = Instant::now();
+            let should_emit = {
+                let mut guard = last_emit.lock().unwrap_or_else(|e| e.into_inner());
+                match *guard {
+                    None => {
+                        *guard = Some(now);
+                        true
+                    }
+                    Some(_) if is_terminal => {
+                        *guard = Some(now);
+                        true
+                    }
+                    Some(prev) if now.duration_since(prev) >= PROGRESS_THROTTLE => {
+                        *guard = Some(now);
+                        true
+                    }
+                    Some(_) => false,
+                }
+            };
+            if should_emit {
+                emitter.emit(WorkerEvent::Progress(progress));
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingWatchItem {
+    last_event: Instant,
+    last_size: Option<u64>,
+    retries: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileFingerprint {
+    size: u64,
+    modified: Option<SystemTime>,
+    processed_at: Instant,
+}
+
+struct ActiveWatcher {
+    _watcher: RecommendedWatcher,
+    watch_dir: PathBuf,
+    watch_dir_canon: Option<PathBuf>,
+    output_dir: PathBuf,
+    output_dir_canon: Option<PathBuf>,
+    delete_original: bool,
+    pending: HashMap<PathBuf, PendingWatchItem>,
+    recently_processed: HashMap<PathBuf, FileFingerprint>,
+}
+
+struct WorkerState {
+    emitter: EventEmitter,
+    keystore: Option<Keystore>,
+    watcher: Option<ActiveWatcher>,
+    watch_rx: Receiver<notify::Result<Event>>,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+impl WorkerState {
+    fn new(
+        evt_tx: Sender<WorkerEvent>,
+        on_event: Option<Arc<dyn Fn() + Send + Sync>>,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            emitter: EventEmitter { evt_tx, on_event },
+            keystore: None,
+            watcher: None,
+            watch_rx: never(),
+            cancel_flag,
+        }
+    }
+
+    fn next_watch_delay(&self) -> Option<Duration> {
+        let active = self.watcher.as_ref()?;
+        if active.pending.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let min_remaining = active
+            .pending
+            .values()
+            .map(|item| WATCH_DEBOUNCE.saturating_sub(now.duration_since(item.last_event)))
+            .min()
+            .unwrap_or(Duration::ZERO);
+        Some(min_remaining.max(WATCH_TICK))
+    }
+
+    fn run(&mut self, cmd_rx: Receiver<WorkerCommand>) {
+        loop {
+            if let Some(delay) = self.next_watch_delay() {
+                let tick = after(delay);
+                select! {
+                    recv(cmd_rx) -> msg => {
+                        match msg {
+                            Ok(cmd) => {
+                                if self.handle_command(cmd) {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                self.handle_shutdown();
+                                break;
+                            }
+                        }
+                    }
+                    recv(self.watch_rx) -> msg => {
+                        match msg {
+                            Ok(res) => self.handle_watch_event(res),
+                            Err(_) => {
+                                self.stop_watcher(true);
+                            }
+                        }
+                    }
+                    recv(tick) -> _ => {
+                        self.process_ready_watch_items();
+                    }
+                }
+            } else {
+                select! {
+                    recv(cmd_rx) -> msg => {
+                        match msg {
+                            Ok(cmd) => {
+                                if self.handle_command(cmd) {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                self.handle_shutdown();
+                                break;
+                            }
+                        }
+                    }
+                    recv(self.watch_rx) -> msg => {
+                        match msg {
+                            Ok(res) => self.handle_watch_event(res),
+                            Err(_) => {
+                                self.stop_watcher(true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handles a single [`WorkerCommand`]. Returns `true` when the worker loop should exit.
+    fn handle_command(&mut self, cmd: WorkerCommand) -> bool {
+        match cmd {
+            WorkerCommand::InitializeKeystore {
+                path,
+                mut master_password,
+            } => {
+                self.handle_initialize_keystore(path, &master_password);
+                master_password.zeroize();
+                false
+            }
+            WorkerCommand::UnlockKeystore {
+                path,
+                mut master_password,
+            } => {
+                self.handle_unlock_keystore(path, &master_password);
+                master_password.zeroize();
+                false
+            }
+            WorkerCommand::RecoverKeystore {
+                path,
+                mut recovery_key,
+                mut new_master_password,
+            } => {
+                self.handle_recover_keystore(path, &recovery_key, &new_master_password);
+                recovery_key.zeroize();
+                new_master_password.zeroize();
+                false
+            }
+            WorkerCommand::LockKeystore => {
+                self.lock_keystore(true);
+                false
+            }
+            WorkerCommand::EncryptPaths {
+                paths,
+                output_dir,
+                options,
+            } => {
+                self.handle_encrypt_paths(paths, output_dir, options);
+                false
+            }
+            WorkerCommand::DecryptVault {
+                vault_path,
+                output_dir,
+            } => {
+                self.handle_decrypt_vault(vault_path, output_dir);
+                false
+            }
+            WorkerCommand::RefreshVaults => {
+                self.handle_refresh_vaults();
+                false
+            }
+            WorkerCommand::ChangeMasterPassword {
+                mut current_password,
+                mut new_password,
+            } => {
+                self.handle_change_master_password(&current_password, &new_password);
+                current_password.zeroize();
+                new_password.zeroize();
+                false
+            }
+            WorkerCommand::RelinkVault { vault_id, new_path } => {
+                self.handle_relink_vault(vault_id, new_path);
+                false
+            }
+            WorkerCommand::DeleteVaultRecord { vault_id } => {
+                self.handle_delete_vault_record(vault_id);
+                false
+            }
+            WorkerCommand::ExportKeystoreBackup { dest_path } => {
+                self.handle_export_keystore_backup(dest_path);
+                false
+            }
+            WorkerCommand::ImportKeystoreBackup {
+                src_path,
+                dest_path,
+            } => {
+                self.handle_import_keystore_backup(src_path, dest_path);
+                false
+            }
+            WorkerCommand::StartWatchFolder {
+                watch_dir,
+                output_dir,
+                delete_original,
+            } => {
+                self.handle_start_watch_folder(watch_dir, output_dir, delete_original);
+                false
+            }
+            WorkerCommand::StopWatchFolder => {
+                self.stop_watcher(true);
+                false
+            }
+            WorkerCommand::Shutdown => {
+                self.handle_shutdown();
+                true
+            }
+        }
+    }
+
+    fn handle_shutdown(&mut self) {
+        self.lock_keystore(false);
+    }
+
+    fn lock_keystore(&mut self, log_action: bool) {
+        if self.watcher.is_some() {
+            self.stop_watcher(log_action);
+        }
+
+        if let Some(mut ks) = self.keystore.take() {
+            ks.lock();
+            drop(ks);
+        }
+
+        if log_action {
+            self.emitter.log(LogLevel::Info, "Keystore locked");
+        }
+        self.emitter.emit(WorkerEvent::Locked);
+    }
+
+    fn handle_initialize_keystore(&mut self, path: PathBuf, master_password: &str) {
+        if self.watcher.is_some() {
+            self.stop_watcher(false);
+        }
+        if let Some(mut ks) = self.keystore.take() {
+            ks.lock();
+        }
+
+        self.emitter.busy(true, "Initializing keystore...");
+        let res = Keystore::initialize(&path, master_password);
+        self.emitter.busy(false, "");
+
+        match res {
+            Ok((ks, recovery_key)) => {
+                let vaults = ks.list_vaults().unwrap_or_default();
+                self.keystore = Some(ks);
+                self.emitter.log(
+                    LogLevel::Success,
+                    format!("Initialized keystore at {}", path.display()),
+                );
+                self.emitter.emit(WorkerEvent::KeystoreInitialized {
+                    recovery_key,
+                    vaults,
+                });
+            }
+            Err(e) => {
+                self.emitter
+                    .error(format!("Failed to initialize keystore: {e}"));
+            }
+        }
+    }
+
+    fn handle_unlock_keystore(&mut self, path: PathBuf, master_password: &str) {
+        if self.watcher.is_some() {
+            self.stop_watcher(false);
+        }
+        if let Some(mut ks) = self.keystore.take() {
+            ks.lock();
+        }
+
+        self.emitter.busy(true, "Unlocking keystore...");
+        let res = Keystore::unlock(&path, master_password);
+        self.emitter.busy(false, "");
+
+        match res {
+            Ok(ks) => {
+                let vaults = ks.list_vaults().unwrap_or_default();
+                let count = vaults.len();
+                self.keystore = Some(ks);
+                self.emitter.log(
+                    LogLevel::Success,
+                    format!("Unlocked keystore ({count} vault(s))"),
+                );
+                self.emitter.emit(WorkerEvent::Unlocked { vaults });
+            }
+            Err(e) => {
+                self.emitter
+                    .error(format!("Failed to unlock keystore: {e}"));
+            }
+        }
+    }
+
+    fn handle_recover_keystore(
+        &mut self,
+        path: PathBuf,
+        recovery_key: &str,
+        new_master_password: &str,
+    ) {
+        if self.watcher.is_some() {
+            self.stop_watcher(false);
+        }
+        if let Some(mut ks) = self.keystore.take() {
+            ks.lock();
+        }
+
+        self.emitter.busy(true, "Recovering keystore...");
+        let res = Keystore::unlock_with_recovery_key(&path, recovery_key, new_master_password);
+        self.emitter.busy(false, "");
+
+        match res {
+            Ok(ks) => {
+                let vaults = ks.list_vaults().unwrap_or_default();
+                let count = vaults.len();
+                self.keystore = Some(ks);
+                self.emitter.log(
+                    LogLevel::Success,
+                    format!("Recovered keystore with new master password ({count} vault(s))"),
+                );
+                self.emitter.emit(WorkerEvent::Unlocked { vaults });
+            }
+            Err(e) => {
+                self.emitter
+                    .error(format!("Failed to recover keystore: {e}"));
+            }
+        }
+    }
+
+    fn handle_refresh_vaults(&mut self) {
+        let Some(ks) = self.keystore.as_ref() else {
+            self.emitter.error(FfenError::KeystoreLocked.to_string());
+            return;
+        };
+
+        match ks.list_vaults() {
+            Ok(vaults) => self.emitter.emit(WorkerEvent::VaultList(vaults)),
+            Err(e) => self
+                .emitter
+                .error(format!("Failed to list vaults: {e}")),
+        }
+    }
+
+    fn handle_change_master_password(&mut self, current_password: &str, new_password: &str) {
+        let Some(ks) = self.keystore.as_mut() else {
+            self.emitter.error(FfenError::KeystoreLocked.to_string());
+            return;
+        };
+
+        self.emitter.busy(true, "Changing master password...");
+        let res = ks.change_master_password(current_password, new_password);
+        self.emitter.busy(false, "");
+
+        match res {
+            Ok(()) => {
+                self.emitter
+                    .log(LogLevel::Success, "Master password changed successfully");
+                self.emitter.emit(WorkerEvent::PasswordChanged);
+            }
+            Err(e) => {
+                self.emitter
+                    .error(format!("Failed to change master password: {e}"));
+            }
+        }
+    }
+
+    fn handle_relink_vault(&mut self, vault_id: Uuid, new_path: PathBuf) {
+        let Some(ks) = self.keystore.as_mut() else {
+            self.emitter.error(FfenError::KeystoreLocked.to_string());
+            return;
+        };
+
+        if !new_path.is_file() {
+            self.emitter.error(format!(
+                "Relink target is not a valid file: {}",
+                new_path.display()
+            ));
+            return;
+        }
+
+        match crate::crypto::read_evault_header(&new_path) {
+            Ok(header) => {
+                if header.entry_id != vault_id {
+                    self.emitter.error(format!(
+                        "Vault ID mismatch: file header has {}, expected {vault_id}",
+                        header.entry_id
+                    ));
+                    return;
+                }
+            }
+            Err(e) => {
+                self.emitter.error(format!(
+                    "Failed to read vault header '{}': {e}",
+                    new_path.display()
+                ));
+                return;
+            }
+        }
+
+        let new_path_str = new_path.to_string_lossy().into_owned();
+        match ks.update_vault_path(vault_id, new_path_str) {
+            Ok(()) => {
+                if let Ok(vaults) = ks.list_vaults() {
+                    self.emitter.emit(WorkerEvent::VaultList(vaults));
+                }
+                self.emitter.log(
+                    LogLevel::Success,
+                    format!("Relinked vault {vault_id} -> {}", new_path.display()),
+                );
+            }
+            Err(e) => {
+                self.emitter
+                    .error(format!("Failed to relink vault {vault_id}: {e}"));
+            }
+        }
+    }
+
+    fn handle_delete_vault_record(&mut self, vault_id: Uuid) {
+        let Some(ks) = self.keystore.as_mut() else {
+            self.emitter.error(FfenError::KeystoreLocked.to_string());
+            return;
+        };
+
+        match ks.delete_vault_record(vault_id) {
+            Ok(removed) => {
+                if let Ok(vaults) = ks.list_vaults() {
+                    self.emitter.emit(WorkerEvent::VaultList(vaults));
+                }
+                self.emitter.log(
+                    LogLevel::Info,
+                    format!("Deleted vault record {vault_id} ({removed} record(s) removed)"),
+                );
+            }
+            Err(e) => {
+                self.emitter
+                    .error(format!("Failed to delete vault record {vault_id}: {e}"));
+            }
+        }
+    }
+
+    fn handle_export_keystore_backup(&mut self, dest_path: PathBuf) {
+        let Some(ks) = self.keystore.as_ref() else {
+            self.emitter.error(FfenError::KeystoreLocked.to_string());
+            return;
+        };
+
+        match ks.export_backup(&dest_path) {
+            Ok(()) => {
+                self.emitter.log(
+                    LogLevel::Success,
+                    format!("Exported keystore backup to {}", dest_path.display()),
+                );
+            }
+            Err(e) => {
+                self.emitter
+                    .error(format!("Failed to export keystore backup: {e}"));
+            }
+        }
+    }
+
+    fn handle_import_keystore_backup(&mut self, src_path: PathBuf, dest_path: PathBuf) {
+        match Keystore::import_backup(&src_path, &dest_path) {
+            Ok(()) => {
+                self.emitter.log(
+                    LogLevel::Success,
+                    format!(
+                        "Imported keystore backup from {} to {}",
+                        src_path.display(),
+                        dest_path.display()
+                    ),
+                );
+                self.emitter.emit(WorkerEvent::KeystoreImported);
+            }
+            Err(e) => {
+                self.emitter
+                    .error(format!("Failed to import keystore backup: {e}"));
+            }
+        }
+    }
+
+    fn handle_encrypt_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        output_dir: PathBuf,
+        mut options: EncryptOptions,
+    ) {
+        if self.keystore.is_none() {
+            self.emitter.error(FfenError::KeystoreLocked.to_string());
+            return;
+        }
+
+        if paths.is_empty() {
+            return;
+        }
+
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        options.cancel = Some(Arc::clone(&self.cancel_flag));
+
+        let total_paths = paths.len();
+        let progress_cb = self.emitter.progress_callback();
+
+        for (idx, path) in paths.into_iter().enumerate() {
+            let label = format!(
+                "Encrypting ({}/{}): {}",
+                idx + 1,
+                total_paths,
+                display_name(&path)
+            );
+            self.emitter.busy(true, label);
+
+            let result = {
+                let Some(ks) = self.keystore.as_mut() else {
+                    self.emitter.busy(false, "");
+                    self.emitter.error(FfenError::KeystoreLocked.to_string());
+                    return;
+                };
+                pipeline::encrypt_path(&path, &output_dir, ks, &options, Some(progress_cb.clone()))
+            };
+
+            match result {
+                Ok(enc_res) => {
+                    self.emitter.log(
+                        LogLevel::Success,
+                        format!(
+                            "Encrypted '{}' -> {} ({}-layer, {} file(s))",
+                            display_name(&path),
+                            enc_res.vault_path.display(),
+                            enc_res.layer_count,
+                            enc_res.file_count
+                        ),
+                    );
+                    self.emitter.emit(WorkerEvent::EncryptCompleted(enc_res));
+                    if let Some(ks) = self.keystore.as_ref() {
+                        if let Ok(vaults) = ks.list_vaults() {
+                            self.emitter.emit(WorkerEvent::VaultList(vaults));
+                        }
+                    }
+                }
+                Err(FfenError::Cancelled) => {
+                    self.emitter.log(
+                        LogLevel::Warning,
+                        "작업이 사용자에 의해 취소되었습니다.",
+                    );
+                    break;
+                }
+                Err(e) => {
+                    self.emitter
+                        .error(format!("Failed to encrypt '{}': {e}", path.display()));
+                }
+            }
+        }
+
+        self.emitter.busy(false, "");
+    }
+
+    fn handle_decrypt_vault(&mut self, vault_path: PathBuf, output_dir: PathBuf) {
+        let Some(ks) = self.keystore.as_ref() else {
+            self.emitter.error(FfenError::KeystoreLocked.to_string());
+            return;
+        };
+
+        self.cancel_flag.store(false, Ordering::SeqCst);
+
+        self.emitter.busy(
+            true,
+            format!("Decrypting: {}", display_name(&vault_path)),
+        );
+
+        let progress_cb = self.emitter.progress_callback();
+
+        let result = pipeline::decrypt_vault_with_cancel(
+            &vault_path,
+            &output_dir,
+            ks,
+            Some(progress_cb),
+            Some(Arc::clone(&self.cancel_flag)),
+        );
+        self.emitter.busy(false, "");
+
+        match result {
+            Ok(dec_res) => {
+                self.emitter.log(
+                    LogLevel::Success,
+                    format!(
+                        "Decrypted '{}' -> {} ({} file(s))",
+                        display_name(&vault_path),
+                        dec_res.output_path.display(),
+                        dec_res.file_count
+                    ),
+                );
+                self.emitter.emit(WorkerEvent::DecryptCompleted(dec_res));
+            }
+            Err(FfenError::Cancelled) => {
+                self.emitter.log(
+                    LogLevel::Warning,
+                    "작업이 사용자에 의해 취소되었습니다.",
+                );
+            }
+            Err(e) => {
+                self.emitter.error(format!(
+                    "Failed to decrypt '{}': {e}",
+                    vault_path.display()
+                ));
+            }
+        }
+    }
+
+    fn handle_start_watch_folder(
+        &mut self,
+        watch_dir: PathBuf,
+        output_dir: PathBuf,
+        delete_original: bool,
+    ) {
+        if self.keystore.is_none() {
+            self.emitter.error(FfenError::KeystoreLocked.to_string());
+            return;
+        }
+
+        if !watch_dir.is_dir() {
+            self.emitter.error(format!(
+                "Watch directory does not exist or is not a directory: {}",
+                watch_dir.display()
+            ));
+            return;
+        }
+
+        if let Err(e) = fs::create_dir_all(&output_dir) {
+            self.emitter.error(format!(
+                "Failed to create watch output directory '{}': {e}",
+                output_dir.display()
+            ));
+            return;
+        }
+
+        // Stop any previously active watcher cleanly.
+        if self.watcher.is_some() {
+            self.stop_watcher(false);
+        }
+
+        let (watch_tx, watch_rx) = crossbeam_channel::unbounded::<notify::Result<Event>>();
+        let mut watcher = match notify::recommended_watcher(move |res| {
+            let _ = watch_tx.send(res);
+        }) {
+            Ok(w) => w,
+            Err(e) => {
+                self.emitter
+                    .error(format!("Failed to initialize file watcher: {e}"));
+                return;
+            }
+        };
+
+        if let Err(e) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
+            self.emitter.error(format!(
+                "Failed to watch directory '{}': {e}",
+                watch_dir.display()
+            ));
+            return;
+        }
+
+        let watch_dir_canon = fs::canonicalize(&watch_dir).ok();
+        let output_dir_canon = fs::canonicalize(&output_dir).ok();
+
+        self.watcher = Some(ActiveWatcher {
+            _watcher: watcher,
+            watch_dir: watch_dir.clone(),
+            watch_dir_canon,
+            output_dir: output_dir.clone(),
+            output_dir_canon,
+            delete_original,
+            pending: HashMap::new(),
+            recently_processed: HashMap::new(),
+        });
+        self.watch_rx = watch_rx;
+
+        self.emitter.log(
+            LogLevel::Info,
+            format!(
+                "Watch folder started: '{}' -> '{}'",
+                watch_dir.display(),
+                output_dir.display()
+            ),
+        );
+        self.emitter.emit(WorkerEvent::WatchStatus {
+            active: true,
+            watch_dir: Some(watch_dir),
+            output_dir: Some(output_dir),
+        });
+    }
+
+    fn stop_watcher(&mut self, log_action: bool) {
+        let was_active = self.watcher.take().is_some();
+        self.watch_rx = never();
+
+        if was_active {
+            if log_action {
+                self.emitter.log(LogLevel::Info, "Watch folder stopped");
+            }
+            self.emitter.emit(WorkerEvent::WatchStatus {
+                active: false,
+                watch_dir: None,
+                output_dir: None,
+            });
+        }
+    }
+
+    fn handle_watch_event(&mut self, event_res: notify::Result<Event>) {
+        let event = match event_res {
+            Ok(ev) => ev,
+            Err(e) => {
+                self.emitter
+                    .log(LogLevel::Warning, format!("File watcher error: {e}"));
+                return;
+            }
+        };
+
+        if !is_relevant_watch_event(&event.kind) {
+            return;
+        }
+
+        let Some(active) = self.watcher.as_mut() else {
+            return;
+        };
+
+        let now = Instant::now();
+        if !active.recently_processed.is_empty() {
+            active
+                .recently_processed
+                .retain(|_, fp| now.duration_since(fp.processed_at) < WATCH_RECENT_COOLDOWN);
+        }
+        for raw_path in event.paths {
+            if should_ignore_watch_path(&raw_path, active) {
+                continue;
+            }
+
+            if !raw_path.exists() {
+                continue;
+            }
+
+            let size = fs::metadata(&raw_path)
+                .ok()
+                .and_then(|m| if m.is_file() { Some(m.len()) } else { None });
+
+            if is_recently_processed(&raw_path, active, now) {
+                continue;
+            }
+
+            active
+                .pending
+                .entry(raw_path)
+                .and_modify(|item| {
+                    item.last_event = now;
+                    item.last_size = size;
+                    item.retries = 0;
+                })
+                .or_insert(PendingWatchItem {
+                    last_event: now,
+                    last_size: size,
+                    retries: 0,
+                });
+        }
+    }
+
+    fn process_ready_watch_items(&mut self) {
+        let now = Instant::now();
+        let mut ready_paths: Vec<PathBuf> = Vec::new();
+        let mut drop_paths: Vec<PathBuf> = Vec::new();
+        let mut defer_updates: Vec<(PathBuf, Option<u64>)> = Vec::new();
+
+        if let Some(active) = self.watcher.as_mut() {
+            // Prune expired cooldown entries.
+            active
+                .recently_processed
+                .retain(|_, fp| now.duration_since(fp.processed_at) < WATCH_RECENT_COOLDOWN);
+
+            for (path, item) in &active.pending {
+                if now.duration_since(item.last_event) < WATCH_DEBOUNCE {
+                    continue;
+                }
+
+                if should_ignore_watch_path(path, active) {
+                    drop_paths.push(path.clone());
+                    continue;
+                }
+
+                let meta = match fs::metadata(path) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        // File disappeared (temporary file or renamed away).
+                        drop_paths.push(path.clone());
+                        continue;
+                    }
+                };
+
+                if meta.is_file() {
+                    let current_size = meta.len();
+                    let size_changed = item.last_size.map(|s| s != current_size).unwrap_or(false);
+                    let readable = File::open(path).is_ok();
+
+                    if size_changed || !readable {
+                        if item.retries >= WATCH_MAX_STABILITY_RETRIES {
+                            drop_paths.push(path.clone());
+                        } else {
+                            defer_updates.push((path.clone(), Some(current_size)));
+                        }
+                        continue;
+                    }
+                    ready_paths.push(path.clone());
+                } else if meta.is_dir() {
+                    if fs::read_dir(path).is_ok() {
+                        ready_paths.push(path.clone());
+                    } else if item.retries >= WATCH_MAX_STABILITY_RETRIES {
+                        drop_paths.push(path.clone());
+                    } else {
+                        defer_updates.push((path.clone(), None));
+                    }
+                } else {
+                    drop_paths.push(path.clone());
+                }
+            }
+
+            for p in drop_paths {
+                active.pending.remove(&p);
+            }
+            for (p, new_size) in defer_updates {
+                if let Some(item) = active.pending.get_mut(&p) {
+                    item.last_event = now;
+                    item.last_size = new_size;
+                    item.retries = item.retries.saturating_add(1);
+                }
+            }
+            for p in &ready_paths {
+                active.pending.remove(p);
+            }
+        }
+
+        if ready_paths.is_empty() {
+            return;
+        }
+
+        ready_paths.sort();
+
+        for path in ready_paths {
+            let (output_dir, delete_original) = match self.watcher.as_ref() {
+                Some(active) => (active.output_dir.clone(), active.delete_original),
+                None => return,
+            };
+
+            if self.keystore.is_none() {
+                self.stop_watcher(false);
+                return;
+            }
+
+            // Capture fingerprint before encryption so trailing OS events are ignored.
+            let pre_fingerprint = fs::metadata(&path).ok().map(|m| FileFingerprint {
+                size: if m.is_file() { m.len() } else { 0 },
+                modified: m.modified().ok(),
+                processed_at: Instant::now(),
+            });
+
+            self.emitter.log(
+                LogLevel::Info,
+                format!("Watch folder detected '{}'; encrypting...", display_name(&path)),
+            );
+            self.emitter.busy(
+                true,
+                format!("Auto-encrypting: {}", display_name(&path)),
+            );
+
+            let progress_cb = self.emitter.progress_callback();
+
+            let options = EncryptOptions {
+                delete_original,
+                cancel: None,
+            };
+            let result = {
+                let Some(ks) = self.keystore.as_mut() else {
+                    self.emitter.busy(false, "");
+                    return;
+                };
+                pipeline::encrypt_path(&path, &output_dir, ks, &options, Some(progress_cb))
+            };
+
+            self.emitter.busy(false, "");
+
+            if let (Some(active), Some(mut fp)) = (self.watcher.as_mut(), pre_fingerprint) {
+                fp.processed_at = Instant::now();
+                active.recently_processed.insert(path.clone(), fp);
+            }
+
+            match result {
+                Ok(enc_res) => {
+                    let msg = format!(
+                        "Auto-encrypted '{}' -> {} ({}-layer, {} file(s))",
+                        display_name(&path),
+                        enc_res.vault_path.display(),
+                        enc_res.layer_count,
+                        enc_res.file_count
+                    );
+                    self.emitter.log(LogLevel::Success, msg.clone());
+                    self.emitter
+                        .emit(WorkerEvent::EncryptCompleted(enc_res.clone()));
+
+                    if let Some(ks) = self.keystore.as_ref() {
+                        if let Ok(vaults) = ks.list_vaults() {
+                            self.emitter.emit(WorkerEvent::VaultList(vaults));
+                        }
+                    }
+
+                    send_os_notification("ffen — Auto-Encryption Complete", &msg);
+                }
+                Err(e) => {
+                    self.emitter.error(format!(
+                        "Watch folder failed to encrypt '{}': {e}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Watch-folder filtering & OS notification helpers
+// ---------------------------------------------------------------------------
+
+fn is_relevant_watch_event(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Create(_)
+            | EventKind::Modify(
+                ModifyKind::Data(_)
+                    | ModifyKind::Name(RenameMode::To | RenameMode::Both | RenameMode::Any)
+                    | ModifyKind::Any
+            )
+    )
+}
+
+fn should_ignore_watch_path(path: &Path, active: &ActiveWatcher) -> bool {
+    if has_ignored_extension(path) {
+        return true;
+    }
+
+    if path == active.watch_dir {
+        return true;
+    }
+
+    if path == active.output_dir || path.starts_with(&active.output_dir) {
+        return true;
+    }
+
+    if let Ok(canon) = fs::canonicalize(path) {
+        if let Some(watch_canon) = &active.watch_dir_canon {
+            if &canon == watch_canon {
+                return true;
+            }
+        }
+        if let Some(out_canon) = &active.output_dir_canon {
+            if &canon == out_canon || canon.starts_with(out_canon) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn has_ignored_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    IGNORED_EXTENSIONS.iter().any(|ignored| *ignored == lower)
+}
+
+fn is_recently_processed(path: &Path, active: &ActiveWatcher, now: Instant) -> bool {
+    let Some(fp) = active.recently_processed.get(path) else {
+        return false;
+    };
+
+    if now.duration_since(fp.processed_at) >= WATCH_RECENT_COOLDOWN {
+        return false;
+    }
+
+    match fs::metadata(path) {
+        Ok(meta) => {
+            let size = if meta.is_file() { meta.len() } else { 0 };
+            let modified = meta.modified().ok();
+            size == fp.size && modified == fp.modified
+        }
+        Err(_) => true,
+    }
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+#[cfg(not(test))]
+fn send_os_notification(summary: &str, body: &str) {
+    let _ = notify_rust::Notification::new()
+        .summary(summary)
+        .body(body)
+        .show();
+}
+
+#[cfg(test)]
+fn send_os_notification(_summary: &str, _body: &str) {}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("ffen_worker_{prefix}_{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn wait_for_event<F>(
+        handle: &WorkerHandle,
+        timeout: Duration,
+        mut predicate: F,
+    ) -> WorkerEvent
+    where
+        F: FnMut(&WorkerEvent) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!("Timed out waiting for worker event. Seen events: {seen:?}");
+            }
+            match handle.receiver().recv_timeout(remaining) {
+                Ok(ev) => {
+                    if predicate(&ev) {
+                        return ev;
+                    }
+                    seen.push(ev);
+                }
+                Err(e) => {
+                    panic!("Channel error ({e}) while waiting for worker event. Seen: {seen:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn worker_full_lifecycle_encrypt_lock_unlock_decrypt() {
+        let tmp = TempDirGuard::new("lifecycle");
+        let db_path = tmp.path().join("keystore.ffen.db");
+        let src_file = tmp.path().join("secret_note.txt");
+        let vaults_dir = tmp.path().join("vaults");
+        let restore_dir = tmp.path().join("restored");
+
+        let original_bytes = b"Top-secret payload for ffen worker lifecycle test!\nLine 2.";
+        fs::write(&src_file, original_bytes).expect("write source file");
+
+        let wakeup_count = Arc::new(AtomicUsize::new(0));
+        let wakeup_clone = Arc::clone(&wakeup_count);
+        let worker = WorkerHandle::spawn(Some(Arc::new(move || {
+            wakeup_clone.fetch_add(1, Ordering::Relaxed);
+        })));
+
+        // 1. Initialize keystore
+        worker
+            .send(WorkerCommand::InitializeKeystore {
+                path: db_path.clone(),
+                master_password: "master-password-123".to_string(),
+            })
+            .expect("send InitializeKeystore");
+
+        let init_ev = wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::KeystoreInitialized { .. })
+        });
+        match init_ev {
+            WorkerEvent::KeystoreInitialized {
+                recovery_key,
+                vaults,
+            } => {
+                assert!(!recovery_key.is_empty());
+                assert!(vaults.is_empty());
+            }
+            other => panic!("Unexpected event: {other:?}"),
+        }
+
+        // 2. Encrypt single file
+        worker
+            .send(WorkerCommand::EncryptPaths {
+                paths: vec![src_file.clone()],
+                output_dir: vaults_dir.clone(),
+                options: EncryptOptions {
+                    delete_original: false,
+                    cancel: None,
+                },
+            })
+            .expect("send EncryptPaths");
+
+        let enc_ev = wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::EncryptCompleted(_))
+        });
+        let vault_path = match enc_ev {
+            WorkerEvent::EncryptCompleted(res) => {
+                assert_eq!(res.layer_count, 2);
+                assert_eq!(res.file_count, 1);
+                assert_eq!(res.total_plaintext_bytes, original_bytes.len() as u64);
+                assert!(res.vault_path.is_file());
+                res.vault_path
+            }
+            other => panic!("Unexpected event: {other:?}"),
+        };
+
+        // 3. Lock keystore
+        worker
+            .send(WorkerCommand::LockKeystore)
+            .expect("send LockKeystore");
+        wait_for_event(&worker, Duration::from_secs(5), |e| {
+            matches!(e, WorkerEvent::Locked)
+        });
+
+        // 4. Unlock keystore
+        worker
+            .send(WorkerCommand::UnlockKeystore {
+                path: db_path.clone(),
+                master_password: "master-password-123".to_string(),
+            })
+            .expect("send UnlockKeystore");
+
+        let unlock_ev = wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::Unlocked { .. })
+        });
+        match unlock_ev {
+            WorkerEvent::Unlocked { vaults } => {
+                assert_eq!(vaults.len(), 1);
+                assert_eq!(vaults[0].original_name, "secret_note.txt");
+            }
+            other => panic!("Unexpected event: {other:?}"),
+        }
+
+        // 5. Decrypt vault and verify restored bytes
+        worker
+            .send(WorkerCommand::DecryptVault {
+                vault_path,
+                output_dir: restore_dir.clone(),
+            })
+            .expect("send DecryptVault");
+
+        let dec_ev = wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::DecryptCompleted(_))
+        });
+        match dec_ev {
+            WorkerEvent::DecryptCompleted(res) => {
+                assert_eq!(res.layer_count, 2);
+                assert_eq!(res.file_count, 1);
+                let restored = fs::read(&res.output_path).expect("read restored file");
+                assert_eq!(restored.as_slice(), original_bytes);
+            }
+            other => panic!("Unexpected event: {other:?}"),
+        }
+
+        // Verify on_event callback was invoked
+        assert!(wakeup_count.load(Ordering::Relaxed) > 0);
+
+        // 6. Clean shutdown
+        worker.shutdown();
+    }
+
+    #[test]
+    fn watch_folder_auto_encrypts_dropped_file() {
+        let tmp = TempDirGuard::new("watch");
+        let db_path = tmp.path().join("keystore.ffen.db");
+        let watch_dir = tmp.path().join("inbox");
+        let output_dir = tmp.path().join("vaults");
+        fs::create_dir_all(&watch_dir).expect("create watch_dir");
+        fs::create_dir_all(&output_dir).expect("create output_dir");
+
+        let worker = WorkerHandle::spawn(None);
+
+        // Initialize keystore
+        worker
+            .send(WorkerCommand::InitializeKeystore {
+                path: db_path,
+                master_password: "watch-password-456".to_string(),
+            })
+            .expect("send InitializeKeystore");
+        wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::KeystoreInitialized { .. })
+        });
+
+        // Start watch folder
+        worker
+            .send(WorkerCommand::StartWatchFolder {
+                watch_dir: watch_dir.clone(),
+                output_dir: output_dir.clone(),
+                delete_original: false,
+            })
+            .expect("send StartWatchFolder");
+
+        let status_ev = wait_for_event(&worker, Duration::from_secs(5), |e| {
+            matches!(e, WorkerEvent::WatchStatus { active: true, .. })
+        });
+        match status_ev {
+            WorkerEvent::WatchStatus {
+                active,
+                watch_dir: wd,
+                output_dir: od,
+            } => {
+                assert!(active);
+                assert_eq!(wd.as_deref(), Some(watch_dir.as_path()));
+                assert_eq!(od.as_deref(), Some(output_dir.as_path()));
+            }
+            other => panic!("Unexpected event: {other:?}"),
+        }
+
+        // Drop an ignored temp file first to confirm it is skipped, plus a real file to auto-encrypt.
+        let ignored_file = watch_dir.join("downloading.crdownload");
+        fs::write(&ignored_file, b"partial download").expect("write ignored file");
+
+        let dropped_file = watch_dir.join("auto_report.txt");
+        let payload = b"Automatically encrypted via ffen watch folder!";
+        fs::write(&dropped_file, payload).expect("write dropped file");
+
+        // Wait for EncryptCompleted event
+        let enc_ev = wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::EncryptCompleted(_))
+        });
+
+        match enc_ev {
+            WorkerEvent::EncryptCompleted(res) => {
+                assert_eq!(res.layer_count, 2);
+                assert_eq!(res.file_count, 1);
+                assert_eq!(res.total_plaintext_bytes, payload.len() as u64);
+                assert!(res.vault_path.is_file());
+                assert_eq!(res.vault_path.parent(), Some(output_dir.as_path()));
+                assert_eq!(
+                    res.vault_path.extension().and_then(|e| e.to_str()),
+                    Some("ffen")
+                );
+            }
+            other => panic!("Unexpected event: {other:?}"),
+        }
+
+        // Stop watch folder
+        worker
+            .send(WorkerCommand::StopWatchFolder)
+            .expect("send StopWatchFolder");
+        wait_for_event(&worker, Duration::from_secs(5), |e| {
+            matches!(e, WorkerEvent::WatchStatus { active: false, .. })
+        });
+
+        // Clean shutdown
+        worker.shutdown();
+    }
+
+    #[test]
+    fn change_master_password_via_worker() {
+        let tmp = TempDirGuard::new("change_pw");
+        let db_path = tmp.path().join("keystore.ffen.db");
+        let worker = WorkerHandle::spawn(None);
+
+        worker
+            .send(WorkerCommand::InitializeKeystore {
+                path: db_path.clone(),
+                master_password: "old-password-111".to_string(),
+            })
+            .expect("send InitializeKeystore");
+        wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::KeystoreInitialized { .. })
+        });
+
+        // Wrong current password should emit Error
+        worker
+            .send(WorkerCommand::ChangeMasterPassword {
+                current_password: "wrong-password".to_string(),
+                new_password: "new-password-222".to_string(),
+            })
+            .expect("send ChangeMasterPassword (wrong)");
+        wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::Error(_))
+        });
+
+        // Valid change should emit PasswordChanged
+        worker
+            .send(WorkerCommand::ChangeMasterPassword {
+                current_password: "old-password-111".to_string(),
+                new_password: "new-password-222".to_string(),
+            })
+            .expect("send ChangeMasterPassword");
+        wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::PasswordChanged)
+        });
+
+        // Lock and verify old password fails, new password succeeds
+        worker
+            .send(WorkerCommand::LockKeystore)
+            .expect("send LockKeystore");
+        wait_for_event(&worker, Duration::from_secs(5), |e| {
+            matches!(e, WorkerEvent::Locked)
+        });
+
+        worker
+            .send(WorkerCommand::UnlockKeystore {
+                path: db_path.clone(),
+                master_password: "old-password-111".to_string(),
+            })
+            .expect("send UnlockKeystore (old)");
+        wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::Error(_))
+        });
+
+        worker
+            .send(WorkerCommand::UnlockKeystore {
+                path: db_path,
+                master_password: "new-password-222".to_string(),
+            })
+            .expect("send UnlockKeystore (new)");
+        wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::Unlocked { .. })
+        });
+
+        worker.shutdown();
+    }
+
+    #[test]
+    fn relink_vault_and_delete_vault_record_via_worker() {
+        let tmp = TempDirGuard::new("relink_delete");
+        let db_path = tmp.path().join("keystore.ffen.db");
+        let src_file = tmp.path().join("doc.txt");
+        let vaults_dir = tmp.path().join("vaults");
+        let moved_dir = tmp.path().join("moved_vaults");
+        fs::create_dir_all(&moved_dir).expect("create moved_dir");
+        fs::write(&src_file, b"relink and delete payload").expect("write source file");
+
+        let worker = WorkerHandle::spawn(None);
+
+        worker
+            .send(WorkerCommand::InitializeKeystore {
+                path: db_path,
+                master_password: "relink-password-333".to_string(),
+            })
+            .expect("send InitializeKeystore");
+        wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::KeystoreInitialized { .. })
+        });
+
+        worker
+            .send(WorkerCommand::EncryptPaths {
+                paths: vec![src_file],
+                output_dir: vaults_dir,
+                options: EncryptOptions {
+                    delete_original: false,
+                    cancel: None,
+                },
+            })
+            .expect("send EncryptPaths");
+
+        let enc_res = match wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::EncryptCompleted(_))
+        }) {
+            WorkerEvent::EncryptCompleted(res) => res,
+            other => panic!("Unexpected event: {other:?}"),
+        };
+
+        let vault_id = enc_res.vault_id;
+        let moved_path = moved_dir.join(
+            enc_res
+                .vault_path
+                .file_name()
+                .expect("vault file name"),
+        );
+        fs::rename(&enc_res.vault_path, &moved_path).expect("move vault file");
+
+        // Mismatched UUID should emit Error
+        worker
+            .send(WorkerCommand::RelinkVault {
+                vault_id: Uuid::new_v4(),
+                new_path: moved_path.clone(),
+            })
+            .expect("send RelinkVault (wrong id)");
+        wait_for_event(&worker, Duration::from_secs(5), |e| {
+            matches!(e, WorkerEvent::Error(_))
+        });
+
+        // Non-existent path should emit Error
+        worker
+            .send(WorkerCommand::RelinkVault {
+                vault_id,
+                new_path: moved_dir.join("does_not_exist.ffen"),
+            })
+            .expect("send RelinkVault (missing file)");
+        wait_for_event(&worker, Duration::from_secs(5), |e| {
+            matches!(e, WorkerEvent::Error(_))
+        });
+
+        // Valid relink should emit refreshed VaultList with updated vault_path
+        worker
+            .send(WorkerCommand::RelinkVault {
+                vault_id,
+                new_path: moved_path.clone(),
+            })
+            .expect("send RelinkVault");
+
+        let expected_path = moved_path.to_string_lossy().into_owned();
+        let vaults = match wait_for_event(&worker, Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                WorkerEvent::VaultList(list)
+                    if list
+                        .iter()
+                        .any(|v| v.id == vault_id && v.vault_path.as_deref() == Some(expected_path.as_str()))
+            )
+        }) {
+            WorkerEvent::VaultList(list) => list,
+            other => panic!("Unexpected event: {other:?}"),
+        };
+        assert_eq!(vaults.len(), 1);
+        assert_eq!(vaults[0].vault_path.as_deref(), Some(expected_path.as_str()));
+
+        // Delete vault record should emit refreshed empty VaultList
+        worker
+            .send(WorkerCommand::DeleteVaultRecord { vault_id })
+            .expect("send DeleteVaultRecord");
+        let after_delete = match wait_for_event(&worker, Duration::from_secs(5), |e| {
+            matches!(e, WorkerEvent::VaultList(list) if list.is_empty())
+        }) {
+            WorkerEvent::VaultList(list) => list,
+            other => panic!("Unexpected event: {other:?}"),
+        };
+        assert!(after_delete.is_empty());
+
+        // Deleting a non-existent record should emit Error
+        worker
+            .send(WorkerCommand::DeleteVaultRecord { vault_id })
+            .expect("send DeleteVaultRecord (missing)");
+        wait_for_event(&worker, Duration::from_secs(5), |e| {
+            matches!(e, WorkerEvent::Error(_))
+        });
+
+        worker.shutdown();
+    }
+
+    #[test]
+    fn export_and_import_keystore_backup_via_worker() {
+        let tmp = TempDirGuard::new("backup");
+        let db_path = tmp.path().join("keystore.ffen.db");
+        let backup_path = tmp.path().join("keystore_backup.ffen.db");
+        let imported_path = tmp.path().join("restored").join("keystore_imported.ffen.db");
+        let src_file = tmp.path().join("note.txt");
+        let vaults_dir = tmp.path().join("vaults");
+        fs::write(&src_file, b"backup test payload").expect("write source file");
+
+        let worker = WorkerHandle::spawn(None);
+
+        worker
+            .send(WorkerCommand::InitializeKeystore {
+                path: db_path,
+                master_password: "backup-password-444".to_string(),
+            })
+            .expect("send InitializeKeystore");
+        wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::KeystoreInitialized { .. })
+        });
+
+        worker
+            .send(WorkerCommand::EncryptPaths {
+                paths: vec![src_file],
+                output_dir: vaults_dir,
+                options: EncryptOptions {
+                    delete_original: false,
+                    cancel: None,
+                },
+            })
+            .expect("send EncryptPaths");
+        wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::EncryptCompleted(_))
+        });
+
+        // Export backup while unlocked
+        worker
+            .send(WorkerCommand::ExportKeystoreBackup {
+                dest_path: backup_path.clone(),
+            })
+            .expect("send ExportKeystoreBackup");
+        wait_for_event(&worker, Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                WorkerEvent::Log {
+                    level: LogLevel::Success,
+                    message,
+                } if message.contains("Exported keystore backup")
+            )
+        });
+        assert!(backup_path.is_file());
+
+        // Lock keystore, then import backup while locked
+        worker
+            .send(WorkerCommand::LockKeystore)
+            .expect("send LockKeystore");
+        wait_for_event(&worker, Duration::from_secs(5), |e| {
+            matches!(e, WorkerEvent::Locked)
+        });
+
+        worker
+            .send(WorkerCommand::ImportKeystoreBackup {
+                src_path: backup_path,
+                dest_path: imported_path.clone(),
+            })
+            .expect("send ImportKeystoreBackup");
+        wait_for_event(&worker, Duration::from_secs(5), |e| {
+            matches!(e, WorkerEvent::KeystoreImported)
+        });
+        assert!(imported_path.is_file());
+
+        // Unlock imported keystore and verify vault record survived
+        worker
+            .send(WorkerCommand::UnlockKeystore {
+                path: imported_path,
+                master_password: "backup-password-444".to_string(),
+            })
+            .expect("send UnlockKeystore (imported)");
+        match wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::Unlocked { .. })
+        }) {
+            WorkerEvent::Unlocked { vaults } => {
+                assert_eq!(vaults.len(), 1);
+                assert_eq!(vaults[0].original_name, "note.txt");
+            }
+            other => panic!("Unexpected event: {other:?}"),
+        }
+
+        worker.shutdown();
+    }
+
+    #[test]
+    fn request_cancel_stops_encrypt_without_error_event() {
+        let tmp = TempDirGuard::new("cancel");
+        let db_path = tmp.path().join("keystore.ffen.db");
+        let vaults_dir = tmp.path().join("vaults");
+
+        // Create several moderately sized files so cancellation triggers mid-batch/mid-pipeline.
+        let mut paths = Vec::new();
+        let payload = vec![0xABu8; 256 * 1024];
+        for i in 0..16 {
+            let p = tmp.path().join(format!("batch_{i:02}.bin"));
+            fs::write(&p, &payload).expect("write batch file");
+            paths.push(p);
+        }
+
+        let worker = WorkerHandle::spawn(None);
+
+        worker
+            .send(WorkerCommand::InitializeKeystore {
+                path: db_path,
+                master_password: "cancel-password-555".to_string(),
+            })
+            .expect("send InitializeKeystore");
+        wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::KeystoreInitialized { .. })
+        });
+
+        worker
+            .send(WorkerCommand::EncryptPaths {
+                paths,
+                output_dir: vaults_dir,
+                options: EncryptOptions {
+                    delete_original: false,
+                    cancel: None,
+                },
+            })
+            .expect("send EncryptPaths");
+
+        // Trigger cancellation as soon as encryption starts reporting progress.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut cancelled_sent = false;
+        let mut saw_cancel_warning = false;
+        let mut completed_count = 0usize;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!("Timed out waiting for cancelled encryption to finish");
+            }
+            match worker.receiver().recv_timeout(remaining) {
+                Ok(ev) => match ev {
+                    WorkerEvent::Progress(_) | WorkerEvent::Busy { active: true, .. }
+                        if !cancelled_sent =>
+                    {
+                        worker.request_cancel();
+                        cancelled_sent = true;
+                    }
+                    WorkerEvent::EncryptCompleted(_) => {
+                        completed_count += 1;
+                    }
+                    WorkerEvent::Log {
+                        level: LogLevel::Warning,
+                        message,
+                    } if message == "작업이 사용자에 의해 취소되었습니다." => {
+                        saw_cancel_warning = true;
+                    }
+                    WorkerEvent::Error(err) => {
+                        panic!("Unexpected WorkerEvent::Error during cancellation: {err}");
+                    }
+                    WorkerEvent::Busy { active: false, .. } if cancelled_sent => {
+                        break;
+                    }
+                    _ => {}
+                },
+                Err(e) => panic!("Channel error while waiting for cancellation: {e}"),
+            }
+        }
+
+        assert!(cancelled_sent, "request_cancel should have been called");
+        assert!(
+            saw_cancel_warning,
+            "Expected Korean cancellation warning log"
+        );
+        assert!(
+            completed_count < 16,
+            "Batch should have stopped early after cancel (completed {completed_count}/16)"
+        );
+
+        worker.shutdown();
+    }
+
+    #[test]
+    fn progress_callback_throttles_bursts_and_keeps_first_and_final() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let emitter = EventEmitter {
+            evt_tx: tx,
+            on_event: None,
+        };
+        let cb = emitter.progress_callback();
+
+        for i in 1..=1000 {
+            cb(PipelineProgress {
+                stage: "encrypt".into(),
+                current: i,
+                total: 1000,
+                message: format!("file_{i}"),
+            });
+        }
+
+        let events: Vec<PipelineProgress> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                WorkerEvent::Progress(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+
+        assert!(
+            events.len() >= 2 && events.len() < 20,
+            "Expected throttled progress count (got {})",
+            events.len()
+        );
+        assert_eq!(events.first().unwrap().current, 1);
+        assert_eq!(events.last().unwrap().current, 1000);
+    }
+}
