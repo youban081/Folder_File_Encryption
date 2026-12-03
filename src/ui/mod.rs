@@ -8,4 +8,4 @@ pub mod manual;
 pub mod tray;
 
 pub use app::{AutoLockTimeout, FfenApp};
-pub use fonts::{configure_korean_fonts, configure_theme};
+pub use fonts::{configure_fonts_for_language, configure_korean_fonts, configure_theme};

@@ -2,13 +2,16 @@
 
 use std::sync::Arc;
 
-use ffen::ui::{configure_korean_fonts, configure_theme, FfenApp};
+use ffen::config::AppConfig;
+use ffen::ui::i18n::app_window_title;
+use ffen::ui::{configure_fonts_for_language, configure_theme, FfenApp};
 use ffen::worker::WorkerHandle;
 
 fn main() -> eframe::Result {
+    let initial_lang = AppConfig::load(&AppConfig::default_path()).language;
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ffen — 파일/폴더 중첩 암호화")
+            .with_title(app_window_title(initial_lang))
             .with_inner_size([960.0, 720.0])
             .with_min_inner_size([760.0, 560.0])
             .with_drag_and_drop(true),
@@ -18,8 +21,8 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "ffen",
         native_options,
-        Box::new(|cc| {
-            let loaded_font = configure_korean_fonts(&cc.egui_ctx);
+        Box::new(move |cc| {
+            let loaded_font = configure_fonts_for_language(&cc.egui_ctx, initial_lang);
             configure_theme(&cc.egui_ctx);
 
             let repaint_ctx = cc.egui_ctx.clone();

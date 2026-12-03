@@ -15,7 +15,8 @@ use crate::config::{AppConfig, OriginalDeletePolicy, WatchDeletePolicy};
 use crate::keystore::{KeyEntryKind, Keystore, VaultSummary};
 use crate::pipeline::{EncryptOptions, PipelineProgress, VaultInspection};
 use crate::ui::auth::{AuthAction, AuthState};
-use crate::ui::i18n::{tr, Language};
+use crate::ui::fonts;
+use crate::ui::i18n::{app_window_title, tr, Language};
 use crate::ui::manual;
 use crate::ui::tray::{SystemTray, TrayAction};
 use crate::worker::{LogLevel, OriginalDeleteMode, WorkerCommand, WorkerEvent, WorkerHandle};
@@ -299,6 +300,13 @@ impl FfenApp {
         }
 
         app
+    }
+
+    fn apply_language_to_ctx(&self, ctx: &egui::Context) {
+        fonts::configure_fonts_for_language(ctx, self.language);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+            app_window_title(self.language).to_string(),
+        ));
     }
 
     fn save_config(&mut self) {
@@ -2663,6 +2671,7 @@ impl FfenApp {
             if new_lang != self.language {
                 self.language = new_lang;
                 self.refresh_vault_subtitles();
+                self.apply_language_to_ctx(ui.ctx());
                 self.save_config();
             }
         }
@@ -3539,6 +3548,7 @@ impl eframe::App for FfenApp {
             );
             if lang_changed {
                 self.refresh_vault_subtitles();
+                self.apply_language_to_ctx(ctx);
                 self.save_config();
             }
             if let Some(auth_action) = auth_action {

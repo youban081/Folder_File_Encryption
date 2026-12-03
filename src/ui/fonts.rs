@@ -1,12 +1,14 @@
 //! Korean font loading and dark theme configuration for `egui`.
 
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Visuals};
 
+use crate::config::Language;
+
 const KOREAN_FONT_NAME: &str = "korean_primary";
-const JAPANESE_FONT_NAME: &str = "japanese_fallback";
+const JAPANESE_FONT_NAME: &str = "japanese_primary";
 
 const WINDOWS_FONT_CANDIDATES: &[&str] = &[
     r"C:\Windows\Fonts\malgun.ttf",
@@ -15,78 +17,106 @@ const WINDOWS_FONT_CANDIDATES: &[&str] = &[
 ];
 
 const WINDOWS_JAPANESE_FONT_CANDIDATES: &[&str] = &[
-    r"C:\Windows\Fonts\YuGothR.ttc",
-    r"C:\Windows\Fonts\YuGothM.ttc",
     r"C:\Windows\Fonts\meiryo.ttc",
+    r"C:\Windows\Fonts\YuGothM.ttc",
+    r"C:\Windows\Fonts\YuGothR.ttc",
     r"C:\Windows\Fonts\msgothic.ttc",
 ];
 
-/// Loads Windows CJK system fonts (`malgun.ttf` for Korean + `YuGothR.ttc`/`meiryo.ttc`
-/// fallback for Japanese) and registers them for Proportional and Monospace families.
+struct CachedCjkFonts {
+    korean: Option<(String, Arc<FontData>)>,
+    japanese: Option<(String, Arc<FontData>)>,
+}
+
+fn load_cached_cjk_fonts() -> &'static CachedCjkFonts {
+    static CACHE: OnceLock<CachedCjkFonts> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let korean = WINDOWS_FONT_CANDIDATES.iter().find_map(|candidate| {
+            fs::read(candidate)
+                .ok()
+                .map(|bytes| ((*candidate).to_string(), Arc::new(FontData::from_owned(bytes))))
+        });
+        let japanese = WINDOWS_JAPANESE_FONT_CANDIDATES.iter().find_map(|candidate| {
+            fs::read(candidate)
+                .ok()
+                .map(|bytes| ((*candidate).to_string(), Arc::new(FontData::from_owned(bytes))))
+        });
+        CachedCjkFonts { korean, japanese }
+    })
+}
+
+/// Loads Windows CJK system fonts with Korean prioritized first (default).
+pub fn configure_korean_fonts(ctx: &egui::Context) -> Option<String> {
+    configure_fonts_for_language(ctx, Language::Korean)
+}
+
+/// Configures CJK system fonts ordered for `lang` so all glyphs in the active language
+/// share a single consistent font baseline (preventing mixed-font vertical jitter in Japanese).
 ///
 /// Returns the loaded primary font path if successful, or `None` if no candidate font could be read.
-pub fn configure_korean_fonts(ctx: &egui::Context) -> Option<String> {
-    let mut loaded_ko: Option<(String, Vec<u8>)> = None;
-    for candidate in WINDOWS_FONT_CANDIDATES {
-        if let Ok(bytes) = fs::read(candidate) {
-            loaded_ko = Some(((*candidate).to_string(), bytes));
-            break;
-        }
-    }
-
-    let mut loaded_ja: Option<(String, Vec<u8>)> = None;
-    for candidate in WINDOWS_JAPANESE_FONT_CANDIDATES {
-        if let Ok(bytes) = fs::read(candidate) {
-            loaded_ja = Some(((*candidate).to_string(), bytes));
-            break;
-        }
-    }
-
-    if loaded_ko.is_none() && loaded_ja.is_none() {
+pub fn configure_fonts_for_language(ctx: &egui::Context, lang: Language) -> Option<String> {
+    let cached = load_cached_cjk_fonts();
+    if cached.korean.is_none() && cached.japanese.is_none() {
         return None;
     }
 
     let mut fonts = FontDefinitions::default();
-    let mut primary_path = None;
-
-    if let Some((font_path, font_bytes)) = loaded_ko {
-        fonts.font_data.insert(
-            KOREAN_FONT_NAME.to_owned(),
-            Arc::new(FontData::from_owned(font_bytes)),
-        );
+    if let Some((_, data)) = &cached.korean {
         fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, KOREAN_FONT_NAME.to_owned());
+            .font_data
+            .insert(KOREAN_FONT_NAME.to_owned(), Arc::clone(data));
+    }
+    if let Some((_, data)) = &cached.japanese {
         fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .push(KOREAN_FONT_NAME.to_owned());
-        primary_path = Some(font_path);
+            .font_data
+            .insert(JAPANESE_FONT_NAME.to_owned(), Arc::clone(data));
     }
 
-    if let Some((font_path, font_bytes)) = loaded_ja {
-        fonts.font_data.insert(
-            JAPANESE_FONT_NAME.to_owned(),
-            Arc::new(FontData::from_owned(font_bytes)),
-        );
+    // Order fonts so the active language's native font comes first (uniform baseline).
+    let ordered: [(&str, bool); 2] = match lang {
+        Language::Japanese => [
+            (JAPANESE_FONT_NAME, cached.japanese.is_some()),
+            (KOREAN_FONT_NAME, cached.korean.is_some()),
+        ],
+        Language::Korean | Language::English => [
+            (KOREAN_FONT_NAME, cached.korean.is_some()),
+            (JAPANESE_FONT_NAME, cached.japanese.is_some()),
+        ],
+    };
+
+    {
         let prop = fonts.families.entry(FontFamily::Proportional).or_default();
-        let insert_idx = usize::from(primary_path.is_some());
-        prop.insert(insert_idx, JAPANESE_FONT_NAME.to_owned());
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .push(JAPANESE_FONT_NAME.to_owned());
-        if primary_path.is_none() {
-            primary_path = Some(font_path);
+        let mut insert_idx = 0usize;
+        for (name, present) in ordered {
+            if present {
+                prop.insert(insert_idx, name.to_owned());
+                insert_idx += 1;
+            }
+        }
+    }
+    {
+        let mono = fonts.families.entry(FontFamily::Monospace).or_default();
+        for (name, present) in ordered {
+            if present {
+                mono.push(name.to_owned());
+            }
         }
     }
 
     ctx.set_fonts(fonts);
-    primary_path
+
+    match lang {
+        Language::Japanese => cached
+            .japanese
+            .as_ref()
+            .or(cached.korean.as_ref())
+            .map(|(p, _)| p.clone()),
+        Language::Korean | Language::English => cached
+            .korean
+            .as_ref()
+            .or(cached.japanese.as_ref())
+            .map(|(p, _)| p.clone()),
+    }
 }
 
 /// Applies a clean, modern dark theme tuned for `ffen`.
