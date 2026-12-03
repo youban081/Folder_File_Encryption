@@ -13,18 +13,20 @@
 //!      `outer.tar` and encrypts it with `DEK_outer` into `<output_dir>/<safe_folder_name>_<short_uuid>.ffen`.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Cursor, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
+use rand::RngCore;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
+use crate::config::OriginalDeleteMode;
 use crate::crypto::{self, CipherSuite, Key256, LayerKind};
 use crate::error::{FfenError, Result};
 use crate::keystore::{KeyEntryKind, Keystore};
@@ -41,11 +43,138 @@ const INMEM_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 /// Options controlling encryption pipeline behavior.
 #[derive(Debug, Clone, Default)]
 pub struct EncryptOptions {
-    /// When `true`, deletes the original source file or directory ONLY after 100% AEAD and SHA-256
-    /// integrity verification of the resulting `.ffen` file succeeds.
+    /// Legacy boolean flag: when `true` and `delete_mode` is `None`, permanently deletes the
+    /// original source file or directory ONLY after 100% AEAD and SHA-256 integrity verification.
     pub delete_original: bool,
+    /// Explicit post-verification deletion mode (Trash, Permanent, or SecureWipe).
+    /// Takes precedence over `delete_original` when `Some`.
+    pub delete_mode: Option<OriginalDeleteMode>,
     /// Optional cooperative cancellation flag checked across pipeline stages and loops.
     pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl EncryptOptions {
+    /// Resolves the effective post-verification deletion mode, if any.
+    pub fn effective_delete_mode(&self) -> Option<OriginalDeleteMode> {
+        self.delete_mode.or(if self.delete_original {
+            Some(OriginalDeleteMode::Permanent)
+        } else {
+            None
+        })
+    }
+}
+
+/// Summary of a single file stored inside a `.ffen` vault manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultEntryInfo {
+    pub rel_path: String,
+    pub plaintext_size: u64,
+}
+
+/// Metadata preview of a `.ffen` vault obtained without decrypting individual Layer 1 files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultInspection {
+    pub vault_id: Uuid,
+    pub root_name: String,
+    pub is_single_file: bool,
+    pub layer_count: u8,
+    pub entries: Vec<VaultEntryInfo>,
+    pub empty_dirs: Vec<String>,
+}
+
+/// Deletes an original file or directory according to `mode`.
+///
+/// - `Trash`: moves the item to the OS Recycle Bin / Trash.
+/// - `Permanent`: removes the file or directory directly from the filesystem.
+/// - `SecureWipe`: overwrites regular files with 1 random pass + 1 zero pass and syncs before removal.
+pub fn delete_original_path(path: &Path, mode: OriginalDeleteMode) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    match mode {
+        OriginalDeleteMode::Trash => trash::delete(path)
+            .map_err(|e| FfenError::Other(format!("Failed to move '{}' to Trash: {e}", path.display()))),
+        OriginalDeleteMode::Permanent => {
+            if meta.is_dir() {
+                fs::remove_dir_all(path)?;
+            } else {
+                fs::remove_file(path)?;
+            }
+            Ok(())
+        }
+        OriginalDeleteMode::SecureWipe => secure_wipe_path(path),
+    }
+}
+
+/// Overwrites regular file contents (1 random pass + 1 zero pass) before removing `path`.
+/// For directories, recursively wipes all regular files inside before removing the directory tree.
+pub fn secure_wipe_path(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        for entry in WalkDir::new(path).contents_first(true) {
+            let entry = entry.map_err(|e| FfenError::Other(format!("WalkDir error: {e}")))?;
+            let p = entry.path();
+            if p == path {
+                continue;
+            }
+            let ft = entry.file_type();
+            if ft.is_file() {
+                secure_wipe_regular_file(p)?;
+            } else if ft.is_symlink() {
+                let _ = fs::remove_file(p);
+            } else if ft.is_dir() {
+                let _ = fs::remove_dir(p);
+            }
+        }
+        fs::remove_dir_all(path)?;
+        Ok(())
+    } else if meta.is_file() {
+        secure_wipe_regular_file(path)
+    } else {
+        fs::remove_file(path)?;
+        Ok(())
+    }
+}
+
+fn secure_wipe_regular_file(path: &Path) -> Result<()> {
+    let len = fs::metadata(path)?.len();
+    if len > 0 {
+        // Clear read-only attribute if present so overwriting succeeds.
+        if let Ok(mut perms) = fs::metadata(path).map(|m| m.permissions()) {
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+
+        if let Ok(mut file) = OpenOptions::new().write(true).open(path) {
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut rng = rand::rngs::OsRng;
+
+            // Pass 1: cryptographically random bytes
+            let mut remaining = len;
+            file.seek(SeekFrom::Start(0))?;
+            while remaining > 0 {
+                let chunk = (remaining as usize).min(buf.len());
+                rng.fill_bytes(&mut buf[..chunk]);
+                file.write_all(&buf[..chunk])?;
+                remaining -= chunk as u64;
+            }
+            file.sync_all()?;
+
+            // Pass 2: zeros
+            buf.fill(0);
+            let mut remaining = len;
+            file.seek(SeekFrom::Start(0))?;
+            while remaining > 0 {
+                let chunk = (remaining as usize).min(buf.len());
+                file.write_all(&buf[..chunk])?;
+                remaining -= chunk as u64;
+            }
+            file.sync_all()?;
+        }
+    }
+
+    fs::remove_file(path)?;
+    Ok(())
 }
 
 /// Progress update emitted during encryption and decryption pipelines.
@@ -352,8 +481,8 @@ pub fn encrypt_single_file(
         let _ = fs::remove_file(&vault_path);
         return Err(e);
     }
-    let original_deleted = if options.delete_original {
-        fs::remove_file(src)?;
+    let original_deleted = if let Some(mode) = options.effective_delete_mode() {
+        delete_original_path(src, mode)?;
         true
     } else {
         false
@@ -792,8 +921,8 @@ pub fn encrypt_folder(
         let _ = fs::remove_file(&vault_path);
         return Err(e);
     }
-    let original_deleted = if options.delete_original {
-        fs::remove_dir_all(src)?;
+    let original_deleted = if let Some(mode) = options.effective_delete_mode() {
+        delete_original_path(src, mode)?;
         true
     } else {
         false
@@ -820,6 +949,128 @@ pub fn decrypt_vault(
     decrypt_vault_with_cancel(vault_path, output_dir, keystore, progress, None)
 }
 
+/// Inspects a `.ffen` vault's manifest and returns the list of contained files and metadata
+/// without decrypting individual Layer 1 files.
+pub fn inspect_vault(vault_path: &Path, keystore: &Keystore) -> Result<VaultInspection> {
+    if !vault_path.is_file() {
+        return Err(FfenError::InvalidPath(format!(
+            "Vault file does not exist: {}",
+            vault_path.display()
+        )));
+    }
+
+    let header = crypto::read_evault_header(vault_path)?;
+    let temp_dir = TempDirGuard::new("inspect")?;
+
+    let (container_path, layer_count) = match header.layer_kind {
+        LayerKind::OuterWrapper => {
+            let dek_outer_bytes = keystore.get_key(header.entry_id)?;
+            let dek_outer_key = Key256::from_bytes(*dek_outer_bytes);
+
+            let outer_unpacked_dir = temp_dir.path().join("outer_unpacked");
+            let _ = decrypt_and_unpack_tar_flat(
+                vault_path,
+                &outer_unpacked_dir,
+                &dek_outer_key,
+                false,
+            )?;
+
+            let outer_manifest_bytes =
+                fs::read(outer_unpacked_dir.join(OUTER_MANIFEST_FILENAME)).map_err(|e| {
+                    FfenError::InvalidFormat(format!(
+                        "Missing or unreadable {OUTER_MANIFEST_FILENAME}: {e}"
+                    ))
+                })?;
+            let outer_manifest: OuterManifest = serde_json::from_slice(&outer_manifest_bytes)?;
+            if outer_manifest.version != MANIFEST_VERSION {
+                return Err(FfenError::InvalidFormat(format!(
+                    "Unsupported outer manifest version: {}",
+                    outer_manifest.version
+                )));
+            }
+            validate_single_name(&outer_manifest.root_name)?;
+            validate_single_name(&outer_manifest.inner_vault_filename)?;
+
+            let inner_vault_path = outer_unpacked_dir.join(&outer_manifest.inner_vault_filename);
+            if !inner_vault_path.is_file() {
+                return Err(FfenError::InvalidFormat(format!(
+                    "Inner vault file '{}' missing from outer wrapper",
+                    outer_manifest.inner_vault_filename
+                )));
+            }
+            (inner_vault_path, 3u8)
+        }
+        LayerKind::FolderContainer => (vault_path.to_path_buf(), 2u8),
+        LayerKind::File => {
+            return Err(FfenError::InvalidFormat(
+                "Cannot inspect a raw File layer directly as a vault".to_string(),
+            ));
+        }
+    };
+
+    let container_header = crypto::read_evault_header(&container_path)?;
+    let dek_bytes = keystore.get_key(container_header.entry_id)?;
+    let dek_key = Key256::from_bytes(*dek_bytes);
+
+    let inner_unpacked_dir = temp_dir.path().join("inner_unpacked");
+    let mut unpacked_inmem =
+        decrypt_and_unpack_tar_flat(&container_path, &inner_unpacked_dir, &dek_key, true)?;
+
+    let manifest_bytes = if let Some(bytes) = unpacked_inmem.remove(FOLDER_MANIFEST_FILENAME) {
+        bytes
+    } else {
+        fs::read(inner_unpacked_dir.join(FOLDER_MANIFEST_FILENAME)).map_err(|e| {
+            FfenError::InvalidFormat(format!(
+                "Missing or unreadable {FOLDER_MANIFEST_FILENAME}: {e}"
+            ))
+        })?
+    };
+    let manifest: FolderManifest = serde_json::from_slice(&manifest_bytes)?;
+    if manifest.version != MANIFEST_VERSION {
+        return Err(FfenError::InvalidFormat(format!(
+            "Unsupported folder manifest version: {}",
+            manifest.version
+        )));
+    }
+    validate_single_name(&manifest.root_name)?;
+
+    let entries = manifest
+        .entries
+        .into_iter()
+        .map(|e| VaultEntryInfo {
+            rel_path: e.rel_path,
+            plaintext_size: e.plaintext_size,
+        })
+        .collect();
+
+    Ok(VaultInspection {
+        vault_id: header.entry_id,
+        root_name: manifest.root_name,
+        is_single_file: manifest.is_single_file,
+        layer_count,
+        entries,
+        empty_dirs: manifest.empty_dirs,
+    })
+}
+
+/// Decrypts only the specified `selected_rel_paths` from a `.ffen` vault into `output_dir`.
+pub fn decrypt_vault_selected(
+    vault_path: &Path,
+    output_dir: &Path,
+    keystore: &Keystore,
+    selected_rel_paths: &[String],
+    progress: Option<ProgressCallback>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<DecryptResult> {
+    if selected_rel_paths.is_empty() {
+        return Err(FfenError::InvalidPath(
+            "No files selected for partial decryption".to_string(),
+        ));
+    }
+    let filter: HashSet<String> = selected_rel_paths.iter().cloned().collect();
+    decrypt_vault_internal(vault_path, output_dir, keystore, Some(&filter), progress, cancel)
+}
+
 /// Decrypts a `.ffen` file with optional cooperative cancellation support.
 ///
 /// If cancelled at any stage before final output commit, the temporary staging directory is
@@ -828,6 +1079,17 @@ pub fn decrypt_vault_with_cancel(
     vault_path: &Path,
     output_dir: &Path,
     keystore: &Keystore,
+    progress: Option<ProgressCallback>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<DecryptResult> {
+    decrypt_vault_internal(vault_path, output_dir, keystore, None, progress, cancel)
+}
+
+fn decrypt_vault_internal(
+    vault_path: &Path,
+    output_dir: &Path,
+    keystore: &Keystore,
+    selected_rel_paths: Option<&HashSet<String>>,
     progress: Option<ProgressCallback>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<DecryptResult> {
@@ -920,6 +1182,7 @@ pub fn decrypt_vault_with_cancel(
                 keystore,
                 top_vault_id: header.entry_id,
                 layer_count: 3,
+                selected_rel_paths,
                 progress: &progress,
                 cancel: &cancel,
             };
@@ -932,6 +1195,7 @@ pub fn decrypt_vault_with_cancel(
                 keystore,
                 top_vault_id: header.entry_id,
                 layer_count: 2,
+                selected_rel_paths,
                 progress: &progress,
                 cancel: &cancel,
             };
@@ -950,6 +1214,7 @@ struct DecryptContext<'a> {
     keystore: &'a Keystore,
     top_vault_id: Uuid,
     layer_count: u8,
+    selected_rel_paths: Option<&'a HashSet<String>>,
     progress: &'a Option<ProgressCallback>,
     cancel: &'a Option<Arc<AtomicBool>>,
 }
@@ -1010,9 +1275,13 @@ fn decrypt_folder_container(
     }
 
     // Validate all empty_dirs and entry paths against path traversal BEFORE writing anything.
-    let mut validated_empty_dirs = Vec::with_capacity(manifest.empty_dirs.len());
-    for dir_rel in &manifest.empty_dirs {
-        validated_empty_dirs.push(validate_relative_path(dir_rel)?);
+    // For partial decryption (`selected_rel_paths.is_some()`), skip recreating unrelated empty dirs.
+    let mut validated_empty_dirs = Vec::new();
+    if ctx.selected_rel_paths.is_none() {
+        validated_empty_dirs.reserve(manifest.empty_dirs.len());
+        for dir_rel in &manifest.empty_dirs {
+            validated_empty_dirs.push(validate_relative_path(dir_rel)?);
+        }
     }
 
     enum EncryptedSource {
@@ -1039,6 +1308,11 @@ fn decrypt_folder_container(
     let mut tasks = Vec::with_capacity(manifest.entries.len());
     for entry in &manifest.entries {
         check_cancelled(ctx.cancel)?;
+        if let Some(selected) = ctx.selected_rel_paths {
+            if !selected.contains(&entry.rel_path) {
+                continue;
+            }
+        }
         validate_single_name(&entry.enc_filename)?;
         let rel_path_buf = validate_relative_path(&entry.rel_path)?;
 
@@ -1081,6 +1355,12 @@ fn decrypt_folder_container(
             expected_sha256: entry.plaintext_sha256.clone(),
             fek_key,
         });
+    }
+
+    if ctx.selected_rel_paths.is_some() && tasks.is_empty() {
+        return Err(FfenError::InvalidPath(
+            "No selected files matched entries in vault".to_string(),
+        ));
     }
 
     emit_progress(
@@ -2143,6 +2423,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(true));
         let opts = EncryptOptions {
             delete_original: true,
+            delete_mode: None,
             cancel: Some(cancel),
         };
 
@@ -2191,6 +2472,7 @@ mod tests {
 
         let opts = EncryptOptions {
             delete_original: true,
+            delete_mode: None,
             cancel: Some(cancel),
         };
 
@@ -2310,5 +2592,78 @@ mod tests {
             dec_elapsed.as_secs_f64() * 1000.0,
             enc.total_plaintext_bytes
         );
+    }
+
+    #[test]
+    fn inspect_vault_and_partial_decrypt_selected_files() {
+        let tmp = TempDirGuard::new("inspect_partial").expect("temp dir");
+        let db_path = tmp.path().join("keystore.ffen.db");
+        let src_dir = tmp.path().join("project_docs");
+        let vaults_dir = tmp.path().join("vaults");
+        let out_dir = tmp.path().join("partial_out");
+
+        fs::create_dir_all(src_dir.join("sub")).expect("create sub");
+        fs::write(src_dir.join("a.txt"), b"alpha content").expect("write a");
+        fs::write(src_dir.join("b.txt"), b"beta content").expect("write b");
+        fs::write(src_dir.join("sub").join("c.txt"), b"gamma nested").expect("write c");
+
+        let (mut ks, _) = Keystore::initialize_with_params(
+            &db_path,
+            "partial-pass-123",
+            crate::keystore::KdfParams {
+                m_cost: 4096,
+                t_cost: 1,
+                p_cost: 1,
+            },
+        )
+        .expect("init keystore");
+
+        let enc = encrypt_path(&src_dir, &vaults_dir, &mut ks, &EncryptOptions::default(), None)
+            .expect("encrypt folder");
+
+        let inspection = inspect_vault(&enc.vault_path, &ks).expect("inspect vault");
+        assert_eq!(inspection.root_name, "project_docs");
+        assert_eq!(inspection.layer_count, 3);
+        assert_eq!(inspection.entries.len(), 3);
+
+        let dec = decrypt_vault_selected(
+            &enc.vault_path,
+            &out_dir,
+            &ks,
+            &["a.txt".to_string(), "sub/c.txt".to_string()],
+            None,
+            None,
+        )
+        .expect("partial decrypt");
+
+        assert_eq!(dec.file_count, 2);
+        assert_eq!(
+            fs::read(out_dir.join("project_docs").join("a.txt")).expect("read a"),
+            b"alpha content"
+        );
+        assert_eq!(
+            fs::read(out_dir.join("project_docs").join("sub").join("c.txt")).expect("read c"),
+            b"gamma nested"
+        );
+        assert!(
+            !out_dir.join("project_docs").join("b.txt").exists(),
+            "unselected file b.txt must not be extracted"
+        );
+    }
+
+    #[test]
+    fn secure_wipe_removes_file_and_directory() {
+        let tmp = TempDirGuard::new("secure_wipe").expect("temp dir");
+        let single_file = tmp.path().join("wipe_me.bin");
+        fs::write(&single_file, vec![0x5Au8; 1024 * 128]).expect("write wipe_me");
+        secure_wipe_path(&single_file).expect("wipe single file");
+        assert!(!single_file.exists());
+
+        let nested_dir = tmp.path().join("wipe_dir");
+        fs::create_dir_all(nested_dir.join("deep")).expect("create nested");
+        fs::write(nested_dir.join("top.txt"), b"top secret").expect("write top");
+        fs::write(nested_dir.join("deep").join("leaf.txt"), b"leaf secret").expect("write leaf");
+        secure_wipe_path(&nested_dir).expect("wipe dir");
+        assert!(!nested_dir.exists());
     }
 }

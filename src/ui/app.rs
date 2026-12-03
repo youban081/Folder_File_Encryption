@@ -1,6 +1,6 @@
 //! Main `eframe::App` implementation for `ffen`.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,9 +11,9 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 pub use crate::config::AutoLockTimeout;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, OriginalDeletePolicy, WatchDeletePolicy};
 use crate::keystore::{KeyEntryKind, Keystore, VaultSummary};
-use crate::pipeline::{EncryptOptions, PipelineProgress};
+use crate::pipeline::{EncryptOptions, PipelineProgress, VaultInspection};
 use crate::ui::auth::{AuthAction, AuthState};
 use crate::ui::manual;
 use crate::ui::tray::{SystemTray, TrayAction};
@@ -42,6 +42,22 @@ enum DeleteOriginalStep {
 struct PendingOriginalDelete {
     paths: Vec<PathBuf>,
     step: DeleteOriginalStep,
+}
+
+#[derive(Debug, Clone)]
+struct PendingVaultDelete {
+    vault_id: Uuid,
+    original_name: String,
+    vault_path: Option<PathBuf>,
+    file_exists: bool,
+}
+
+#[derive(Debug, Clone)]
+struct VaultPreviewState {
+    vault_path: PathBuf,
+    inspection: VaultInspection,
+    selected: HashSet<String>,
+    search: String,
 }
 
 #[derive(Debug, Clone)]
@@ -102,13 +118,17 @@ pub struct FfenApp {
     last_activity: Instant,
 
     output_dir: PathBuf,
-    delete_original: bool,
+    delete_policy: OriginalDeletePolicy,
 
     watch_dir: Option<PathBuf>,
-    watch_delete_original: bool,
+    watch_delete_policy: WatchDeletePolicy,
+    watch_recursive: bool,
+    watch_encrypt_existing: bool,
     watch_active: bool,
     active_watch_dir: Option<PathBuf>,
     active_watch_output_dir: Option<PathBuf>,
+
+    auto_backup_dir: Option<PathBuf>,
 
     busy: bool,
     busy_label: String,
@@ -117,7 +137,8 @@ pub struct FfenApp {
     vault_cache: Vec<CachedVaultEntry>,
     vault_search: String,
     filtered_vault_indices: Vec<usize>,
-    confirm_delete_vault: Option<Uuid>,
+    pending_vault_delete: Option<PendingVaultDelete>,
+    vault_preview: Option<VaultPreviewState>,
     pending_original_delete: Option<PendingOriginalDelete>,
 
     // Settings tab: master password change state (zeroized on submit, lock, exit, Drop).
@@ -127,6 +148,11 @@ pub struct FfenApp {
     pw_show: bool,
     pw_change_pending: bool,
     pw_change_status: Option<(bool, String)>,
+
+    // Settings tab: recovery key rotation state (zeroized on submit, lock, exit, Drop).
+    rk_rotate_password: String,
+    rk_rotate_pending: bool,
+    rk_rotate_status: Option<(bool, String)>,
 
     logs: VecDeque<LogEntry>,
 }
@@ -149,7 +175,10 @@ impl FfenApp {
 
         let keystore_path = Keystore::default_path();
         let keystore_exists = Keystore::exists(&keystore_path);
+        let delete_policy = config.effective_delete_policy();
+        let watch_delete_policy = config.effective_watch_delete_policy();
         let output_dir = config.output_dir.unwrap_or_else(default_output_dir);
+        let auto_backup_dir = config.auto_backup_dir;
 
         let mut app = Self {
             worker,
@@ -165,19 +194,23 @@ impl FfenApp {
             auto_lock: config.auto_lock,
             last_activity: Instant::now(),
             output_dir,
-            delete_original: config.delete_original,
+            delete_policy,
             watch_dir: config.watch_dir,
-            watch_delete_original: config.watch_delete_original,
+            watch_delete_policy,
+            watch_recursive: config.watch_recursive,
+            watch_encrypt_existing: config.watch_encrypt_existing,
             watch_active: false,
             active_watch_dir: None,
             active_watch_output_dir: None,
+            auto_backup_dir: auto_backup_dir.clone(),
             busy: false,
             busy_label: String::new(),
             progress: None,
             vault_cache: Vec::new(),
             vault_search: String::new(),
             filtered_vault_indices: Vec::new(),
-            confirm_delete_vault: None,
+            pending_vault_delete: None,
+            vault_preview: None,
             pending_original_delete: None,
             pw_current: String::new(),
             pw_new: String::new(),
@@ -185,8 +218,17 @@ impl FfenApp {
             pw_show: false,
             pw_change_pending: false,
             pw_change_status: None,
+            rk_rotate_password: String::new(),
+            rk_rotate_pending: false,
+            rk_rotate_status: None,
             logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
         };
+
+        if auto_backup_dir.is_some() {
+            app.send_command(WorkerCommand::SetAutoBackupDir {
+                dir: auto_backup_dir,
+            });
+        }
 
         if let Some(font_path) = loaded_font {
             app.push_log(LogLevel::Info, format!("한글 폰트 로드 완료: {font_path}"));
@@ -217,8 +259,13 @@ impl FfenApp {
         let cfg = AppConfig {
             output_dir: Some(self.output_dir.clone()),
             watch_dir: self.watch_dir.clone(),
-            delete_original: self.delete_original,
-            watch_delete_original: self.watch_delete_original,
+            delete_original: self.delete_policy != OriginalDeletePolicy::Ask,
+            delete_policy: self.delete_policy,
+            watch_delete_original: self.watch_delete_policy != WatchDeletePolicy::Keep,
+            watch_delete_policy: self.watch_delete_policy,
+            watch_recursive: self.watch_recursive,
+            watch_encrypt_existing: self.watch_encrypt_existing,
+            auto_backup_dir: self.auto_backup_dir.clone(),
             auto_lock: self.auto_lock,
             minimize_to_tray_on_close: self.minimize_to_tray_on_close,
         };
@@ -234,6 +281,8 @@ impl FfenApp {
         self.pw_new.clear();
         self.pw_confirm.zeroize();
         self.pw_confirm.clear();
+        self.rk_rotate_password.zeroize();
+        self.rk_rotate_password.clear();
     }
 
     fn push_log(&mut self, level: LogLevel, message: impl Into<String>) {
@@ -322,11 +371,14 @@ impl FfenApp {
                 WorkerEvent::Locked => {
                     self.unlocked = false;
                     self.clear_vaults();
-                    self.confirm_delete_vault = None;
+                    self.pending_vault_delete = None;
+                    self.vault_preview = None;
                     self.pending_original_delete = None;
                     self.clear_password_change_inputs();
                     self.pw_change_pending = false;
                     self.pw_change_status = None;
+                    self.rk_rotate_pending = false;
+                    self.rk_rotate_status = None;
                     self.watch_active = false;
                     self.active_watch_dir = None;
                     self.active_watch_output_dir = None;
@@ -337,6 +389,23 @@ impl FfenApp {
                 }
                 WorkerEvent::VaultList(vaults) => {
                     self.set_vaults(vaults);
+                }
+                WorkerEvent::VaultInspected {
+                    vault_path,
+                    inspection,
+                } => {
+                    let selected: HashSet<String> = inspection
+                        .entries
+                        .iter()
+                        .map(|e| e.rel_path.clone())
+                        .collect();
+                    self.vault_preview = Some(VaultPreviewState {
+                        vault_path,
+                        inspection,
+                        selected,
+                        search: String::new(),
+                    });
+                    saw_activity = true;
                 }
                 WorkerEvent::Busy { active, label } => {
                     self.busy = active;
@@ -416,6 +485,16 @@ impl FfenApp {
                         "마스터 비밀번호가 성공적으로 변경되었습니다.".to_string(),
                     ));
                 }
+                WorkerEvent::RecoveryKeyRotated { recovery_key } => {
+                    self.clear_password_change_inputs();
+                    self.rk_rotate_pending = false;
+                    self.rk_rotate_status = Some((
+                        true,
+                        "새 복구 키가 발급되었습니다. 표시된 창에서 반드시 백업하세요.".to_string(),
+                    ));
+                    self.auth.open_recovery_key_modal(recovery_key);
+                    saw_activity = true;
+                }
                 WorkerEvent::KeystoreImported => {
                     self.keystore_exists = Keystore::exists(&self.keystore_path);
                     self.auth.clear_error();
@@ -433,6 +512,9 @@ impl FfenApp {
                     } else if self.pw_change_pending {
                         self.pw_change_pending = false;
                         self.pw_change_status = Some((false, msg));
+                    } else if self.rk_rotate_pending {
+                        self.rk_rotate_pending = false;
+                        self.rk_rotate_status = Some((false, msg));
                     }
                 }
             }
@@ -518,10 +600,13 @@ impl FfenApp {
             return;
         }
 
-        if self.pending_original_delete.is_some() {
+        if self.pending_original_delete.is_some()
+            || self.pending_vault_delete.is_some()
+            || self.vault_preview.is_some()
+        {
             self.push_log(
                 LogLevel::Warning,
-                "원본 삭제 확인 창을 먼저 처리한 뒤 다시 드롭하세요.",
+                "열려 있는 대화 상자를 먼저 닫은 뒤 다시 드롭하세요.",
             );
             return;
         }
@@ -549,7 +634,8 @@ impl FfenApp {
                 paths: to_encrypt,
                 output_dir: self.output_dir.clone(),
                 options: EncryptOptions {
-                    delete_original: self.delete_original,
+                    delete_original: false,
+                    delete_mode: self.delete_policy.auto_mode(),
                     cancel: None,
                 },
             });
@@ -910,23 +996,58 @@ impl FfenApp {
 
             ui.add_space(6.0);
 
-            // Delete-original checkbox
-            ui.horizontal(|ui| {
-                if ui
-                    .checkbox(
-                        &mut self.delete_original,
-                        "무결성 검증(AEAD+SHA-256) 후 원본 안전 삭제",
-                    )
-                    .changed()
-                {
+            // Post-encryption original delete policy selector
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("암호화 후 원본 처리:").strong());
+                let mut policy_changed = false;
+                egui::ComboBox::from_id_salt("encrypt_delete_policy_selector")
+                    .selected_text(self.delete_policy.label())
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for policy in OriginalDeletePolicy::ALL {
+                            if ui
+                                .selectable_value(&mut self.delete_policy, policy, policy.label())
+                                .changed()
+                            {
+                                policy_changed = true;
+                            }
+                        }
+                    });
+                if policy_changed {
                     self.save_config();
                 }
-                if self.delete_original {
-                    ui.label(
-                        RichText::new("주의: 검증 통과 후 원본이 삭제됩니다")
+
+                match self.delete_policy {
+                    OriginalDeletePolicy::Ask => {
+                        ui.label(
+                            RichText::new("암호화·검증 완료 후 삭제 여부를 확인합니다")
+                                .size(11.5)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    }
+                    OriginalDeletePolicy::Trash => {
+                        ui.label(
+                            RichText::new("검증 통과 시 원본이 휴지통으로 자동 이동됩니다")
+                                .size(11.5)
+                                .color(Color32::from_rgb(94, 234, 212)),
+                        );
+                    }
+                    OriginalDeletePolicy::Permanent => {
+                        ui.label(
+                            RichText::new("주의: 검증 통과 시 원본이 영구 삭제됩니다")
+                                .size(11.5)
+                                .color(Color32::from_rgb(251, 191, 36)),
+                        );
+                    }
+                    OriginalDeletePolicy::SecureWipe => {
+                        ui.label(
+                            RichText::new(
+                                "주의: 덮어쓰기 후 영구 삭제됩니다 (SSD는 웨어 레벨링 특성상 완전 소거가 보장되지 않을 수 있음)",
+                            )
                             .size(11.5)
-                            .color(Color32::from_rgb(251, 191, 36)),
-                    );
+                            .color(Color32::from_rgb(248, 113, 113)),
+                        );
+                    }
                 }
             });
 
@@ -952,7 +1073,8 @@ impl FfenApp {
                                 paths: files,
                                 output_dir: self.output_dir.clone(),
                                 options: EncryptOptions {
-                                    delete_original: self.delete_original,
+                                    delete_original: false,
+                                    delete_mode: self.delete_policy.auto_mode(),
                                     cancel: None,
                                 },
                             });
@@ -972,7 +1094,8 @@ impl FfenApp {
                             paths: vec![folder],
                             output_dir: self.output_dir.clone(),
                             options: EncryptOptions {
-                                delete_original: self.delete_original,
+                                delete_original: false,
+                                delete_mode: self.delete_policy.auto_mode(),
                                 cancel: None,
                             },
                         });
@@ -1137,10 +1260,12 @@ impl FfenApp {
                             .clicked()
                         {
                             if let Some(watch_dir) = self.watch_dir.clone() {
-                                self.send_command(WorkerCommand::StartWatchFolder {
+                                self.send_command(WorkerCommand::StartWatchFolderWithOptions {
                                     watch_dir,
                                     output_dir: self.output_dir.clone(),
-                                    delete_original: self.watch_delete_original,
+                                    delete_mode: self.watch_delete_policy.delete_mode(),
+                                    recursive: self.watch_recursive,
+                                    encrypt_existing: self.watch_encrypt_existing,
                                 });
                             }
                         }
@@ -1158,14 +1283,50 @@ impl FfenApp {
                 });
             });
 
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("자동 암호화 후 원본:");
+                let mut watch_policy_changed = false;
+                ui.add_enabled_ui(!self.watch_active, |ui| {
+                    egui::ComboBox::from_id_salt("watch_delete_policy_selector")
+                        .selected_text(self.watch_delete_policy.label())
+                        .width(175.0)
+                        .show_ui(ui, |ui| {
+                            for policy in WatchDeletePolicy::ALL {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.watch_delete_policy,
+                                        policy,
+                                        policy.label(),
+                                    )
+                                    .changed()
+                                {
+                                    watch_policy_changed = true;
+                                }
+                            }
+                        });
+                });
+                if watch_policy_changed {
+                    self.save_config();
+                }
+
+                ui.add_space(6.0);
+                if ui
+                    .add_enabled(
+                        !self.watch_active,
+                        egui::Checkbox::new(&mut self.watch_recursive, "하위 폴더 포함 감시"),
+                    )
+                    .changed()
+                {
+                    self.save_config();
+                }
+
                 if ui
                     .add_enabled(
                         !self.watch_active,
                         egui::Checkbox::new(
-                            &mut self.watch_delete_original,
-                            "자동 암호화 및 무결성 검증 후 원본 안전 삭제",
+                            &mut self.watch_encrypt_existing,
+                            "시작 시 기존 파일 일괄 암호화",
                         ),
                     )
                     .changed()
@@ -1247,10 +1408,10 @@ impl FfenApp {
             }
 
             let mut decrypt_request: Option<PathBuf> = None;
+            let mut inspect_request: Option<PathBuf> = None;
             let mut relink_request: Option<(Uuid, PathBuf)> = None;
-            let mut delete_request: Option<Uuid> = None;
+            let mut open_delete_modal: Option<PendingVaultDelete> = None;
             let busy = self.busy;
-            let mut confirm_delete_vault = self.confirm_delete_vault;
 
             let total_rows = self.filtered_vault_indices.len();
             ScrollArea::vertical()
@@ -1331,43 +1492,25 @@ impl FfenApp {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let has_path = entry.file_exists;
 
-                                        // Inline delete confirmation / delete record button
-                                        if confirm_delete_vault == Some(vault_id) {
-                                            if ui
-                                                .add_enabled(!busy, egui::Button::new("취소"))
-                                                .clicked()
-                                            {
-                                                confirm_delete_vault = None;
-                                            }
-                                            if ui
-                                                .add_enabled(
-                                                    !busy,
-                                                    egui::Button::new(
-                                                        RichText::new("삭제 확인")
-                                                            .strong()
-                                                            .color(Color32::from_rgb(254, 226, 226)),
-                                                    )
-                                                    .fill(Color32::from_rgb(153, 27, 27)),
-                                                )
-                                                .clicked()
-                                            {
-                                                delete_request = Some(vault_id);
-                                                confirm_delete_vault = None;
-                                            }
-                                        } else if ui
+                                        if ui
                                             .add_enabled(
                                                 !busy,
                                                 egui::Button::new(
-                                                    RichText::new("기록 삭제")
+                                                    RichText::new("삭제")
                                                         .color(Color32::from_rgb(248, 113, 113)),
                                                 ),
                                             )
                                             .on_hover_text(
-                                                "Keystore에서 이 볼트의 키 기록을 삭제합니다. (.ffen 파일 자체는 삭제되지 않습니다)",
+                                                "Keystore 기록 삭제 또는 .ffen 파일까지 함께 삭제할지 선택합니다.",
                                             )
                                             .clicked()
                                         {
-                                            confirm_delete_vault = Some(vault_id);
+                                            open_delete_modal = Some(PendingVaultDelete {
+                                                vault_id,
+                                                original_name: vault.original_name.clone(),
+                                                vault_path: vault.vault_path.as_deref().map(PathBuf::from),
+                                                file_exists: has_path,
+                                            });
                                         }
 
                                         // Relink vault path button when missing on disk
@@ -1390,6 +1533,21 @@ impl FfenApp {
                                                 .pick_file()
                                             {
                                                 relink_request = Some((vault_id, new_path));
+                                            }
+                                        }
+
+                                        if ui
+                                            .add_enabled(
+                                                !busy && has_path,
+                                                egui::Button::new("미리보기"),
+                                            )
+                                            .on_hover_text(
+                                                "볼트 내부 파일 목록을 확인하고 원하는 파일만 선택 복호화합니다.",
+                                            )
+                                            .clicked()
+                                        {
+                                            if let Some(path_str) = &vault.vault_path {
+                                                inspect_request = Some(PathBuf::from(path_str));
                                             }
                                         }
 
@@ -1417,19 +1575,20 @@ impl FfenApp {
                     }
                 });
 
-            self.confirm_delete_vault = confirm_delete_vault;
-
             if let Some(vault_path) = decrypt_request {
                 self.send_command(WorkerCommand::DecryptVault {
                     vault_path,
                     output_dir: self.output_dir.clone(),
                 });
             }
+            if let Some(vault_path) = inspect_request {
+                self.send_command(WorkerCommand::InspectVault { vault_path });
+            }
             if let Some((vault_id, new_path)) = relink_request {
                 self.send_command(WorkerCommand::RelinkVault { vault_id, new_path });
             }
-            if let Some(vault_id) = delete_request {
-                self.send_command(WorkerCommand::DeleteVaultRecord { vault_id });
+            if let Some(pending) = open_delete_modal {
+                self.pending_vault_delete = Some(pending);
             }
         });
     }
@@ -1657,6 +1816,123 @@ impl FfenApp {
                     self.send_command(WorkerCommand::ExportKeystoreBackup { dest_path });
                 }
             }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            ui.label(
+                RichText::new("Keystore 자동 백업 폴더")
+                    .size(13.0)
+                    .strong()
+                    .color(Color32::from_rgb(226, 232, 240)),
+            );
+            ui.label(
+                RichText::new(
+                    "지정해 두면 새 볼트가 생성되거나 Keystore가 변경될 때마다 keystore_auto_backup.ffen.db 파일을 자동으로 갱신합니다.",
+                )
+                .size(11.5)
+                .color(Color32::from_rgb(148, 163, 184)),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let backup_display = self
+                    .auto_backup_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(사용 안 함)".to_string());
+                ui.label(
+                    RichText::new(backup_display)
+                        .monospace()
+                        .size(11.5)
+                        .color(Color32::from_rgb(203, 213, 225)),
+                );
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("자동 백업 폴더 선택..."))
+                    .clicked()
+                {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.auto_backup_dir = Some(dir.clone());
+                        self.save_config();
+                        self.send_command(WorkerCommand::SetAutoBackupDir { dir: Some(dir) });
+                    }
+                }
+                if self.auto_backup_dir.is_some()
+                    && ui
+                        .add_enabled(!self.busy, egui::Button::new("자동 백업 해제"))
+                        .clicked()
+                {
+                    self.auto_backup_dir = None;
+                    self.save_config();
+                    self.send_command(WorkerCommand::SetAutoBackupDir { dir: None });
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+
+        // 4. 복구 키(Recovery Key) 재발급 카드
+        section_card(ui, |ui| {
+            ui.label(
+                RichText::new("복구 키(Recovery Key) 재발급")
+                    .size(15.0)
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "현재 마스터 비밀번호를 확인한 뒤 새로운 256비트 복구 키를 발급합니다. 기존 복구 키는 즉시 무효화되며 새 복구 키는 1회만 표시됩니다.",
+                )
+                .size(12.0)
+                .color(Color32::from_rgb(148, 163, 184)),
+            );
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            ui.label("현재 마스터 비밀번호 확인");
+            ui.horizontal(|ui| {
+                ui.add_enabled(
+                    !self.busy,
+                    TextEdit::singleline(&mut self.rk_rotate_password)
+                        .password(!self.pw_show)
+                        .hint_text("현재 마스터 비밀번호를 입력하세요")
+                        .desired_width(300.0),
+                );
+                if ui
+                    .add_enabled(
+                        !self.busy,
+                        egui::Button::new(
+                            RichText::new("새 복구 키 재발급")
+                                .strong()
+                                .color(Color32::from_rgb(10, 20, 24)),
+                        )
+                        .fill(Color32::from_rgb(245, 158, 11)),
+                    )
+                    .clicked()
+                {
+                    if self.rk_rotate_password.is_empty() {
+                        self.rk_rotate_status =
+                            Some((false, "현재 마스터 비밀번호를 입력하세요.".into()));
+                    } else {
+                        self.rk_rotate_status = None;
+                        let current_password = std::mem::take(&mut self.rk_rotate_password);
+                        self.rk_rotate_pending = true;
+                        self.send_command(WorkerCommand::RotateRecoveryKey { current_password });
+                    }
+                }
+            });
+
+            if let Some((ok, msg)) = &self.rk_rotate_status {
+                ui.add_space(8.0);
+                let color = if *ok {
+                    Color32::from_rgb(52, 211, 153)
+                } else {
+                    Color32::from_rgb(248, 113, 113)
+                };
+                ui.label(RichText::new(msg).size(12.5).color(color));
+            }
         });
     }
 
@@ -1692,14 +1968,21 @@ impl FfenApp {
 
         let mut action: Option<ModalAction> = None;
 
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            action = Some(match pending_snapshot.step {
+                DeleteOriginalStep::ConfirmDelete => ModalAction::Keep,
+                DeleteOriginalStep::ChooseMethod => ModalAction::BackToConfirm,
+            });
+        }
+
         egui::Window::new(title)
             .id(egui::Id::new("delete_original_modal_window"))
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .min_width(500.0)
-            .max_width(500.0)
+            .min_width(540.0)
+            .max_width(540.0)
             .show(ctx, |ui| {
                 match pending_snapshot.step {
                     DeleteOriginalStep::ConfirmDelete => {
@@ -1816,6 +2099,14 @@ impl FfenApp {
                                     .size(12.0)
                                     .color(Color32::from_rgb(253, 186, 116)),
                                 );
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(
+                                        "• 보안 삭제 (덮어쓰기): 난수·0으로 덮어쓴 뒤 삭제합니다. (SSD는 웨어 레벨링 특성상 완전 소거가 보장되지 않을 수 있음)",
+                                    )
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(252, 165, 165)),
+                                );
                             });
 
                         ui.add_space(12.0);
@@ -1825,8 +2116,8 @@ impl FfenApp {
                         ui.horizontal(|ui| {
                             if ui
                                 .add(
-                                    egui::Button::new("뒤로")
-                                        .min_size(egui::vec2(64.0, 32.0)),
+                                    egui::Button::new("뒤로 (Esc)")
+                                        .min_size(egui::vec2(76.0, 32.0)),
                                 )
                                 .clicked()
                             {
@@ -1837,12 +2128,32 @@ impl FfenApp {
                                 if ui
                                     .add(
                                         egui::Button::new(
+                                            RichText::new("보안 삭제")
+                                                .strong()
+                                                .color(Color32::from_rgb(254, 226, 226)),
+                                        )
+                                        .fill(Color32::from_rgb(127, 29, 29))
+                                        .min_size(egui::vec2(86.0, 32.0)),
+                                    )
+                                    .on_hover_text("난수 + 0으로 덮어쓴 뒤 영구 삭제합니다.")
+                                    .clicked()
+                                {
+                                    action = Some(ModalAction::DeleteWithMode(
+                                        OriginalDeleteMode::SecureWipe,
+                                    ));
+                                }
+
+                                ui.add_space(6.0);
+
+                                if ui
+                                    .add(
+                                        egui::Button::new(
                                             RichText::new("완전히 삭제")
                                                 .strong()
                                                 .color(Color32::from_rgb(254, 226, 226)),
                                         )
-                                        .fill(Color32::from_rgb(153, 27, 27))
-                                        .min_size(egui::vec2(104.0, 32.0)),
+                                        .fill(Color32::from_rgb(185, 28, 28))
+                                        .min_size(egui::vec2(96.0, 32.0)),
                                     )
                                     .clicked()
                                 {
@@ -1861,7 +2172,7 @@ impl FfenApp {
                                                 .color(Color32::from_rgb(10, 20, 24)),
                                         )
                                         .fill(Color32::from_rgb(45, 212, 191))
-                                        .min_size(egui::vec2(124.0, 32.0)),
+                                        .min_size(egui::vec2(118.0, 32.0)),
                                     )
                                     .clicked()
                                 {
@@ -1875,7 +2186,7 @@ impl FfenApp {
                                 if ui
                                     .add(
                                         egui::Button::new("취소")
-                                            .min_size(egui::vec2(64.0, 32.0)),
+                                            .min_size(egui::vec2(56.0, 32.0)),
                                     )
                                     .clicked()
                                 {
@@ -1912,6 +2223,349 @@ impl FfenApp {
                     }
                 }
             }
+        }
+    }
+
+    fn render_vault_delete_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_vault_delete.clone() else {
+            return;
+        };
+
+        render_modal_backdrop(ctx, "vault_delete_modal_backdrop");
+
+        enum VaultDeleteAction {
+            Cancel,
+            RecordOnly,
+            WithFile(OriginalDeleteMode),
+        }
+
+        let mut action: Option<VaultDeleteAction> = None;
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            action = Some(VaultDeleteAction::Cancel);
+        }
+
+        egui::Window::new("볼트 삭제 확인")
+            .id(egui::Id::new("vault_delete_modal_window"))
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .min_width(500.0)
+            .max_width(500.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("'{}' 볼트를 삭제하시겠습니까?", pending.original_name))
+                        .size(14.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                ui.add_space(6.0);
+                if let Some(p) = &pending.vault_path {
+                    ui.label(
+                        RichText::new(p.display().to_string())
+                            .monospace()
+                            .size(11.5)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                }
+                ui.add_space(8.0);
+                Frame::new()
+                    .fill(Color32::from_rgb(42, 26, 20))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(217, 119, 6)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(
+                                "주의: Keystore에서 키 기록을 삭제하면 백업이 없는 한 해당 .ffen 볼트를 다시 복호화할 수 없습니다.",
+                            )
+                            .size(12.0)
+                            .color(Color32::from_rgb(253, 186, 116)),
+                        );
+                    });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(egui::Button::new("취소 (Esc)").min_size(egui::vec2(76.0, 32.0)))
+                        .clicked()
+                    {
+                        action = Some(VaultDeleteAction::Cancel);
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("기록만 삭제").strong())
+                                .min_size(egui::vec2(96.0, 32.0)),
+                        )
+                        .on_hover_text("Keystore 기록만 지우고 .ffen 파일은 디스크에 남깁니다.")
+                        .clicked()
+                    {
+                        action = Some(VaultDeleteAction::RecordOnly);
+                    }
+
+                    if pending.file_exists {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("기록 + .ffen 휴지통")
+                                        .strong()
+                                        .color(Color32::from_rgb(10, 20, 24)),
+                                )
+                                .fill(Color32::from_rgb(45, 212, 191))
+                                .min_size(egui::vec2(138.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            action = Some(VaultDeleteAction::WithFile(OriginalDeleteMode::Trash));
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("기록 + .ffen 완전 삭제")
+                                        .strong()
+                                        .color(Color32::from_rgb(254, 226, 226)),
+                                )
+                                .fill(Color32::from_rgb(153, 27, 27))
+                                .min_size(egui::vec2(146.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            action =
+                                Some(VaultDeleteAction::WithFile(OriginalDeleteMode::Permanent));
+                        }
+                    }
+                });
+            });
+
+        if let Some(act) = action {
+            self.pending_vault_delete = None;
+            match act {
+                VaultDeleteAction::Cancel => {}
+                VaultDeleteAction::RecordOnly => {
+                    self.send_command(WorkerCommand::DeleteVaultWithFile {
+                        vault_id: pending.vault_id,
+                        vault_path: None,
+                        delete_file_mode: None,
+                    });
+                }
+                VaultDeleteAction::WithFile(mode) => {
+                    self.send_command(WorkerCommand::DeleteVaultWithFile {
+                        vault_id: pending.vault_id,
+                        vault_path: pending.vault_path,
+                        delete_file_mode: Some(mode),
+                    });
+                }
+            }
+        }
+    }
+
+    fn render_vault_preview_modal(&mut self, ctx: &egui::Context) {
+        if self.vault_preview.is_none() {
+            return;
+        }
+
+        render_modal_backdrop(ctx, "vault_preview_modal_backdrop");
+
+        let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut decrypt_selected_req: Option<(PathBuf, Vec<String>)> = None;
+        let mut decrypt_all_req: Option<PathBuf> = None;
+        let busy = self.busy;
+
+        if let Some(preview) = &mut self.vault_preview {
+            let total_entries = preview.inspection.entries.len();
+            let total_bytes: u64 = preview
+                .inspection
+                .entries
+                .iter()
+                .map(|e| e.plaintext_size)
+                .sum();
+
+            egui::Window::new(format!("볼트 미리보기 — {}", preview.inspection.root_name))
+                .id(egui::Id::new("vault_preview_modal_window"))
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .min_width(580.0)
+                .max_width(580.0)
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        status_badge(
+                            ui,
+                            &format!("{}중 암호화", preview.inspection.layer_count),
+                            Color32::from_rgb(19, 78, 74),
+                            Color32::from_rgb(94, 234, 212),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "총 {}개 파일 ({})  •  선택됨: {}개",
+                                total_entries,
+                                format_bytes(total_bytes),
+                                preview.selected.len()
+                            ))
+                            .size(12.5)
+                            .color(Color32::from_rgb(203, 213, 225)),
+                        );
+                    });
+
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut preview.search)
+                                .hint_text("파일 경로 필터...")
+                                .desired_width(260.0),
+                        );
+                        if ui.small_button("전체 선택").clicked() {
+                            preview.selected = preview
+                                .inspection
+                                .entries
+                                .iter()
+                                .map(|e| e.rel_path.clone())
+                                .collect();
+                        }
+                        if ui.small_button("선택 해제").clicked() {
+                            preview.selected.clear();
+                        }
+                    });
+
+                    ui.add_space(6.0);
+
+                    let query = preview.search.trim().to_lowercase();
+                    Frame::new()
+                        .fill(Color32::from_rgb(14, 18, 26))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 66)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ScrollArea::vertical()
+                                .id_salt("vault_preview_entries_scroll")
+                                .max_height(260.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for entry in &preview.inspection.entries {
+                                        if !query.is_empty()
+                                            && !entry.rel_path.to_lowercase().contains(&query)
+                                        {
+                                            continue;
+                                        }
+                                        let mut checked = preview.selected.contains(&entry.rel_path);
+                                        ui.horizontal(|ui| {
+                                            if ui.checkbox(&mut checked, "").changed() {
+                                                if checked {
+                                                    preview.selected.insert(entry.rel_path.clone());
+                                                } else {
+                                                    preview.selected.remove(&entry.rel_path);
+                                                }
+                                            }
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&entry.rel_path)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(Color32::from_rgb(226, 232, 240)),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&entry.rel_path);
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(format_bytes(
+                                                            entry.plaintext_size,
+                                                        ))
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(Color32::from_rgb(148, 163, 184)),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    }
+                                });
+                        });
+
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(egui::Button::new("닫기 (Esc)").min_size(egui::vec2(76.0, 32.0)))
+                            .clicked()
+                        {
+                            close_modal = true;
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let selected_count = preview.selected.len();
+                            if ui
+                                .add_enabled(
+                                    !busy && selected_count > 0,
+                                    egui::Button::new(
+                                        RichText::new(format!(
+                                            "선택 항목 복호화 ({selected_count}개)"
+                                        ))
+                                        .strong()
+                                        .color(Color32::from_rgb(10, 20, 24)),
+                                    )
+                                    .fill(Color32::from_rgb(45, 212, 191))
+                                    .min_size(egui::vec2(160.0, 32.0)),
+                                )
+                                .clicked()
+                            {
+                                let selected_vec: Vec<String> = preview
+                                    .inspection
+                                    .entries
+                                    .iter()
+                                    .filter(|e| preview.selected.contains(&e.rel_path))
+                                    .map(|e| e.rel_path.clone())
+                                    .collect();
+                                decrypt_selected_req =
+                                    Some((preview.vault_path.clone(), selected_vec));
+                                close_modal = true;
+                            }
+
+                            ui.add_space(6.0);
+
+                            if ui
+                                .add_enabled(
+                                    !busy,
+                                    egui::Button::new(RichText::new("전체 복호화").strong())
+                                        .min_size(egui::vec2(96.0, 32.0)),
+                                )
+                                .clicked()
+                            {
+                                decrypt_all_req = Some(preview.vault_path.clone());
+                                close_modal = true;
+                            }
+                        });
+                    });
+                });
+        }
+
+        if close_modal {
+            self.vault_preview = None;
+        }
+        if let Some((vault_path, selected_rel_paths)) = decrypt_selected_req {
+            self.send_command(WorkerCommand::DecryptVaultSelected {
+                vault_path,
+                output_dir: self.output_dir.clone(),
+                selected_rel_paths,
+            });
+        } else if let Some(vault_path) = decrypt_all_req {
+            self.send_command(WorkerCommand::DecryptVault {
+                vault_path,
+                output_dir: self.output_dir.clone(),
+            });
         }
     }
 }
@@ -1985,8 +2639,14 @@ impl eframe::App for FfenApp {
         // One-time Recovery Key modal stays on top until acknowledged.
         if self.auth.is_recovery_modal_open() {
             self.auth.show_recovery_key_modal(ctx);
-        } else if self.unlocked && self.pending_original_delete.is_some() {
-            self.render_delete_original_modal(ctx);
+        } else if self.unlocked {
+            if self.pending_original_delete.is_some() {
+                self.render_delete_original_modal(ctx);
+            } else if self.pending_vault_delete.is_some() {
+                self.render_vault_delete_modal(ctx);
+            } else if self.vault_preview.is_some() {
+                self.render_vault_preview_modal(ctx);
+            }
         }
 
         // Demand-driven repaint scheduling:
@@ -2026,6 +2686,35 @@ fn status_badge(ui: &mut egui::Ui, text: &str, fill: Color32, text_color: Color3
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(11.5).strong().color(text_color));
         });
+}
+
+fn render_modal_backdrop(ctx: &egui::Context, id: &str) {
+    let screen_rect = ctx.screen_rect();
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen_rect.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+        });
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn render_delete_target_list(ui: &mut egui::Ui, paths: &[PathBuf]) {

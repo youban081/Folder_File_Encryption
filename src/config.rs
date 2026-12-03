@@ -51,6 +51,92 @@ impl AutoLockTimeout {
     }
 }
 
+/// How an original plaintext file or directory should be deleted after encryption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OriginalDeleteMode {
+    /// Move the original file or directory to the OS Recycle Bin / Trash.
+    Trash,
+    /// Permanently remove the original file or directory from disk.
+    Permanent,
+    /// Overwrite regular file contents with random and zero passes before permanent removal.
+    SecureWipe,
+}
+
+impl OriginalDeleteMode {
+    /// Localized display label for UI selectors and logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Trash => "휴지통으로 이동",
+            Self::Permanent => "완전히 삭제",
+            Self::SecureWipe => "보안 삭제 (덮어쓰기)",
+        }
+    }
+}
+
+/// Post-encryption original deletion policy for manual encryption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum OriginalDeletePolicy {
+    #[default]
+    Ask,
+    Trash,
+    Permanent,
+    SecureWipe,
+}
+
+impl OriginalDeletePolicy {
+    pub const ALL: [Self; 4] = [Self::Ask, Self::Trash, Self::Permanent, Self::SecureWipe];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "매번 물어보기",
+            Self::Trash => "검증 후 휴지통으로 이동",
+            Self::Permanent => "검증 후 완전히 삭제",
+            Self::SecureWipe => "검증 후 보안 삭제 (덮어쓰기)",
+        }
+    }
+
+    pub fn auto_mode(self) -> Option<OriginalDeleteMode> {
+        match self {
+            Self::Ask => None,
+            Self::Trash => Some(OriginalDeleteMode::Trash),
+            Self::Permanent => Some(OriginalDeleteMode::Permanent),
+            Self::SecureWipe => Some(OriginalDeleteMode::SecureWipe),
+        }
+    }
+}
+
+/// Post-encryption original deletion policy for Watch Folder auto-encryption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WatchDeletePolicy {
+    #[default]
+    Keep,
+    Trash,
+    Permanent,
+    SecureWipe,
+}
+
+impl WatchDeletePolicy {
+    pub const ALL: [Self; 4] = [Self::Keep, Self::Trash, Self::Permanent, Self::SecureWipe];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Keep => "원본 보존",
+            Self::Trash => "휴지통으로 이동",
+            Self::Permanent => "완전히 삭제",
+            Self::SecureWipe => "보안 삭제 (덮어쓰기)",
+        }
+    }
+
+    pub fn delete_mode(self) -> Option<OriginalDeleteMode> {
+        match self {
+            Self::Keep => None,
+            Self::Trash => Some(OriginalDeleteMode::Trash),
+            Self::Permanent => Some(OriginalDeleteMode::Permanent),
+            Self::SecureWipe => Some(OriginalDeleteMode::SecureWipe),
+        }
+    }
+}
+
 /// Persistent user-configurable application settings.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -58,12 +144,36 @@ pub struct AppConfig {
     pub output_dir: Option<PathBuf>,
     pub watch_dir: Option<PathBuf>,
     pub delete_original: bool,
+    pub delete_policy: OriginalDeletePolicy,
     pub watch_delete_original: bool,
+    pub watch_delete_policy: WatchDeletePolicy,
+    pub watch_recursive: bool,
+    pub watch_encrypt_existing: bool,
+    pub auto_backup_dir: Option<PathBuf>,
     pub auto_lock: AutoLockTimeout,
     pub minimize_to_tray_on_close: bool,
 }
 
 impl AppConfig {
+    /// Migrates legacy `delete_original: true` into `OriginalDeletePolicy::Permanent` when
+    /// `delete_policy` is still at its default (`Ask`).
+    pub fn effective_delete_policy(&self) -> OriginalDeletePolicy {
+        if self.delete_policy == OriginalDeletePolicy::Ask && self.delete_original {
+            OriginalDeletePolicy::Permanent
+        } else {
+            self.delete_policy
+        }
+    }
+
+    /// Migrates legacy `watch_delete_original: true` into `WatchDeletePolicy::Permanent` when
+    /// `watch_delete_policy` is still at its default (`Keep`).
+    pub fn effective_watch_delete_policy(&self) -> WatchDeletePolicy {
+        if self.watch_delete_policy == WatchDeletePolicy::Keep && self.watch_delete_original {
+            WatchDeletePolicy::Permanent
+        } else {
+            self.watch_delete_policy
+        }
+    }
     /// Returns the default platform-appropriate path for `config.json`.
     pub fn default_path() -> PathBuf {
         if let Some(proj_dirs) = ProjectDirs::from("com", "ffen", "ffen") {
@@ -163,7 +273,12 @@ mod tests {
             output_dir: Some(PathBuf::from("/tmp/output")),
             watch_dir: Some(PathBuf::from("/tmp/watch")),
             delete_original: true,
+            delete_policy: OriginalDeletePolicy::Trash,
             watch_delete_original: true,
+            watch_delete_policy: WatchDeletePolicy::SecureWipe,
+            watch_recursive: true,
+            watch_encrypt_existing: true,
+            auto_backup_dir: Some(PathBuf::from("/tmp/backup")),
             auto_lock: AutoLockTimeout::ThirtyMinutes,
             minimize_to_tray_on_close: true,
         };

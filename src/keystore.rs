@@ -573,6 +573,60 @@ impl Keystore {
         Ok(())
     }
 
+    /// Verifies `current_password`, generates a brand-new 256-bit Recovery Key,
+    /// re-wraps `DB_KEY` under the new Recovery Key (invalidating the previous one),
+    /// atomically persists the keystore, and returns the new Recovery Key string.
+    pub fn rotate_recovery_key(&mut self, current_password: &str) -> Result<String> {
+        self.ensure_unlocked()?;
+
+        let current_salt = decode_fixed_hex::<SALT_LEN>(
+            &self.header.argon2_salt_hex,
+            "argon2_salt",
+        )?;
+        let current_kek = derive_kek(
+            current_password.as_bytes(),
+            &current_salt,
+            self.header.kdf_params,
+        )?;
+        let current_nonce = decode_fixed_hex::<NONCE_LEN>(
+            &self.header.master_wrapped_dek_nonce_hex,
+            "master_wrapped_dek_nonce",
+        )?;
+        let current_ct = decode_hex_vec(
+            &self.header.master_wrapped_dek_ct_hex,
+            "master_wrapped_dek_ct",
+        )?;
+
+        let unwrapped_db_key =
+            unwrap_key(&current_kek, &current_nonce, &current_ct, AAD_MASTER_DEK)?;
+        if *unwrapped_db_key != *self.db_key {
+            return Err(FfenError::AuthenticationFailed);
+        }
+
+        let new_recovery_key_bytes = random_key_32();
+        let new_recovery_key_str = format_recovery_key(&new_recovery_key_bytes);
+        let new_recovery_salt = random_bytes::<SALT_LEN>();
+        let new_recovery_kek = derive_kek(
+            &*new_recovery_key_bytes,
+            &new_recovery_salt,
+            self.header.kdf_params,
+        )?;
+        let (new_recovery_nonce, new_recovery_ct) =
+            wrap_key(&new_recovery_kek, &self.db_key, AAD_RECOVERY_DEK)?;
+
+        let prev_header = self.header.clone();
+        self.header.recovery_salt_hex = hex::encode(new_recovery_salt);
+        self.header.recovery_wrapped_dek_nonce_hex = hex::encode(new_recovery_nonce);
+        self.header.recovery_wrapped_dek_ct_hex = hex::encode(new_recovery_ct);
+
+        if let Err(e) = self.save() {
+            self.header = prev_header;
+            return Err(e);
+        }
+
+        Ok(new_recovery_key_str)
+    }
+
     /// Updates the stored `vault_path` for an existing record and persists the keystore to disk.
     pub fn update_vault_path(&mut self, id: Uuid, new_path: String) -> Result<()> {
         self.ensure_unlocked()?;
@@ -1580,5 +1634,43 @@ mod tests {
             locked.update_record_unsaved(outer_id, String::new(), String::new(), None, Vec::new()),
             Err(FfenError::KeystoreLocked)
         ));
+    }
+
+    #[test]
+    fn rotate_recovery_key_invalidates_old_and_allows_recovery_with_new() {
+        let dir = TempDirGuard::new("rotate_rk");
+        let db_path = dir.db_path();
+        let kdf = KdfParams {
+            m_cost: 4096,
+            t_cost: 1,
+            p_cost: 1,
+        };
+
+        let (mut ks, old_rk) =
+            Keystore::initialize_with_params(&db_path, "master-pass-123", kdf)
+                .expect("init keystore");
+
+        // Wrong password must fail without changing recovery key.
+        assert!(matches!(
+            ks.rotate_recovery_key("wrong-pass"),
+            Err(FfenError::AuthenticationFailed)
+        ));
+
+        let new_rk = ks
+            .rotate_recovery_key("master-pass-123")
+            .expect("rotate recovery key");
+        assert_ne!(old_rk, new_rk);
+        drop(ks);
+
+        // Old recovery key must no longer work.
+        assert!(matches!(
+            Keystore::unlock_with_recovery_key(&db_path, &old_rk, "reset-pass-456"),
+            Err(FfenError::AuthenticationFailed)
+        ));
+
+        // New recovery key must unlock and reset password cleanly.
+        let recovered = Keystore::unlock_with_recovery_key(&db_path, &new_rk, "reset-pass-456")
+            .expect("recover with new key");
+        assert!(recovered.is_unlocked());
     }
 }
