@@ -1,5 +1,9 @@
 # ffen — Folder & File Encryption
 
+> Requires Rust 1.89 or newer. Decryption refuses an existing destination file or folder; it never overwrites or merges it. Choose another output directory or move the existing item first.
+>
+> Saves and backups are refused if another instance changed the keystore. Lock and unlock again to reload it. Original deletion rechecks file contents and vault integrity, which adds verification time for large files.
+
 [한국어](README.md) | **English** | [日本語](README.ja.md)
 
 A Rust desktop security vault application that protects local files and folders with multi-layer AEAD (Authenticated Encryption with Associated Data) encryption, automatic key management (KMS), and full integrity verification.

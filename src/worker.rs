@@ -388,6 +388,7 @@ pub struct WorkerHandle {
     cmd_tx: Sender<WorkerCommand>,
     evt_rx: Receiver<WorkerEvent>,
     cancel_flag: Arc<AtomicBool>,
+    lock_requested: Arc<AtomicBool>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -401,11 +402,13 @@ impl WorkerHandle {
         let (evt_tx, evt_rx) = crossbeam_channel::unbounded::<WorkerEvent>();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let worker_cancel_flag = Arc::clone(&cancel_flag);
+        let lock_requested = Arc::new(AtomicBool::new(false));
+        let worker_lock_requested = Arc::clone(&lock_requested);
 
         let handle = thread::Builder::new()
             .name("ffen-worker".to_string())
             .spawn(move || {
-                let mut state = WorkerState::new(evt_tx, on_event, worker_cancel_flag);
+                let mut state = WorkerState::new(evt_tx, on_event, worker_cancel_flag, worker_lock_requested);
                 state.run(cmd_rx);
             })
             .expect("failed to spawn ffen-worker thread");
@@ -414,6 +417,7 @@ impl WorkerHandle {
             cmd_tx,
             evt_rx,
             cancel_flag,
+            lock_requested,
             join_handle: Mutex::new(Some(handle)),
         }
     }
@@ -425,6 +429,10 @@ impl WorkerHandle {
 
     /// Sends a [`WorkerCommand`] to the background worker thread.
     pub fn send(&self, cmd: WorkerCommand) -> Result<()> {
+        if matches!(cmd, WorkerCommand::LockKeystore | WorkerCommand::Shutdown) {
+            self.lock_requested.store(true, Ordering::SeqCst);
+            self.request_cancel();
+        }
         self.cmd_tx
             .send(cmd)
             .map_err(|e| FfenError::Channel(format!("Failed to send worker command: {e}")))
@@ -451,6 +459,8 @@ impl WorkerHandle {
         };
 
         if let Some(handle) = join_handle {
+            self.lock_requested.store(true, Ordering::SeqCst);
+            self.request_cancel();
             let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
             let _ = handle.join();
         }
@@ -579,6 +589,8 @@ struct WorkerState {
     watcher: Option<ActiveWatcher>,
     watch_rx: Receiver<notify::Result<Event>>,
     cancel_flag: Arc<AtomicBool>,
+    lock_requested: Arc<AtomicBool>,
+    pending_deletions: HashMap<PathBuf, (pipeline::SourceSnapshot, PathBuf, [u8; 32])>,
 }
 
 impl WorkerState {
@@ -586,6 +598,7 @@ impl WorkerState {
         evt_tx: Sender<WorkerEvent>,
         on_event: Option<Arc<dyn Fn() + Send + Sync>>,
         cancel_flag: Arc<AtomicBool>,
+        lock_requested: Arc<AtomicBool>,
     ) -> Self {
         Self {
             emitter: EventEmitter { evt_tx, on_event },
@@ -594,6 +607,8 @@ impl WorkerState {
             watcher: None,
             watch_rx: never(),
             cancel_flag,
+            lock_requested,
+            pending_deletions: HashMap::new(),
         }
     }
 
@@ -610,6 +625,15 @@ impl WorkerState {
             .min()
             .unwrap_or(Duration::ZERO);
         Some(min_remaining.max(WATCH_TICK))
+    }
+
+    fn reset_cancellation(&self) {
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        // Lock requests publish the priority flag before cancellation. Recheck it after
+        // resetting so a request arriving between dispatch and task startup is not lost.
+        if self.lock_requested.load(Ordering::SeqCst) {
+            self.cancel_flag.store(true, Ordering::SeqCst);
+        }
     }
 
     fn run(&mut self, cmd_rx: Receiver<WorkerCommand>) {
@@ -671,7 +695,27 @@ impl WorkerState {
     }
 
     /// Handles a single [`WorkerCommand`]. Returns `true` when the worker loop should exit.
-    fn handle_command(&mut self, cmd: WorkerCommand) -> bool {
+    fn handle_command(&mut self, mut cmd: WorkerCommand) -> bool {
+        // A queued operation must not reset cancellation while an urgent lock is pending.
+        if self.lock_requested.load(Ordering::SeqCst)
+            && !matches!(cmd, WorkerCommand::LockKeystore | WorkerCommand::Shutdown)
+        {
+            self.lock_keystore(false);
+            match &mut cmd {
+                WorkerCommand::InitializeKeystore { master_password, .. }
+                | WorkerCommand::UnlockKeystore { master_password, .. } => master_password.zeroize(),
+                WorkerCommand::RecoverKeystore { recovery_key, new_master_password, .. } => {
+                    recovery_key.zeroize(); new_master_password.zeroize();
+                }
+                WorkerCommand::ChangeMasterPassword { current_password, new_password } => {
+                    current_password.zeroize(); new_password.zeroize();
+                }
+                WorkerCommand::RotateRecoveryKey { current_password } => current_password.zeroize(),
+                _ => {}
+            }
+            self.emitter.log(LogLevel::Warning, "Queued operation cancelled because a lock is pending");
+            return false;
+        }
         match cmd {
             WorkerCommand::InitializeKeystore {
                 path,
@@ -700,6 +744,7 @@ impl WorkerState {
                 false
             }
             WorkerCommand::LockKeystore => {
+                self.lock_requested.store(false, Ordering::SeqCst);
                 self.lock_keystore(true);
                 false
             }
@@ -836,6 +881,7 @@ impl WorkerState {
     }
 
     fn lock_keystore(&mut self, log_action: bool) {
+        self.pending_deletions.clear();
         if self.watcher.is_some() {
             self.stop_watcher(log_action);
         }
@@ -1197,7 +1243,7 @@ impl WorkerState {
             return;
         }
 
-        self.cancel_flag.store(false, Ordering::SeqCst);
+        self.reset_cancellation();
         options.cancel = Some(Arc::clone(&self.cancel_flag));
 
         let total_paths = paths.len();
@@ -1205,6 +1251,7 @@ impl WorkerState {
         let mut prompt_delete_paths: Vec<PathBuf> = Vec::new();
 
         for (idx, path) in paths.into_iter().enumerate() {
+            self.pending_deletions.remove(&path);
             let label = format!(
                 "Encrypting ({}/{}): {}",
                 idx + 1,
@@ -1224,6 +1271,7 @@ impl WorkerState {
 
             match result {
                 Ok(enc_res) => {
+                    let deletion_snapshot: Result<_> = Ok(enc_res.deletion_snapshot.clone());
                     let should_prompt =
                         !enc_res.original_deleted && enc_res.original_delete_warning.is_none();
                     self.emitter.log(
@@ -1239,9 +1287,20 @@ impl WorkerState {
                     if let Some(warning) = &enc_res.original_delete_warning {
                         self.emitter.log(LogLevel::Warning, warning.clone());
                     }
+                    let vault_path_for_delete = enc_res.vault_path.clone();
                     self.emitter.emit(WorkerEvent::EncryptCompleted(enc_res));
                     if should_prompt {
-                        prompt_delete_paths.push(path);
+                        match deletion_snapshot.and_then(|snapshot| {
+                            snapshot.verify(&path, Some(&self.cancel_flag))?;
+                            let digest = pipeline::hash_file_with_cancel(&vault_path_for_delete, Some(&self.cancel_flag))?;
+                            Ok((snapshot, digest))
+                        }) {
+                            Ok((snapshot, digest)) => {
+                                self.pending_deletions.insert(path.clone(), (snapshot, vault_path_for_delete, digest));
+                                prompt_delete_paths.push(path);
+                            }
+                            Err(e) => self.emitter.log(LogLevel::Warning, format!("Original retained: {e}")),
+                        }
                     }
                     if let Some(ks) = self.keystore.as_ref() {
                         if let Ok(vaults) = ks.list_vaults() {
@@ -1289,6 +1348,19 @@ impl WorkerState {
         self.emitter.busy(true, busy_label);
 
         for path in paths {
+            let Some((snapshot, vault_path, digest)) = self.pending_deletions.remove(&path) else {
+                self.emitter.error(format!("No verified encryption is pending for '{}'", path.display()));
+                continue;
+            };
+            if let Err(e) = snapshot.verify(&path, Some(&self.cancel_flag)).and_then(|()| {
+                if pipeline::hash_file_with_cancel(&vault_path, Some(&self.cancel_flag))? != digest {
+                    return Err(FfenError::IntegrityCheckFailed("Vault changed after encryption; original retained".into()));
+                }
+                Ok(())
+            }) {
+                self.emitter.error(format!("Original retained '{}': {e}", path.display()));
+                continue;
+            }
             match fs::symlink_metadata(&path) {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1340,7 +1412,8 @@ impl WorkerState {
             true,
             format!("볼트 내용 읽는 중: {}", display_name(&vault_path)),
         );
-        let res = pipeline::inspect_vault(&vault_path, ks);
+        self.reset_cancellation();
+        let res = pipeline::inspect_vault_with_cancel(&vault_path, ks, Some(&self.cancel_flag));
         self.emitter.busy(false, "");
 
         match res {
@@ -1370,7 +1443,7 @@ impl WorkerState {
             return;
         };
 
-        self.cancel_flag.store(false, Ordering::SeqCst);
+        self.reset_cancellation();
         self.emitter.busy(
             true,
             format!(
@@ -1421,7 +1494,7 @@ impl WorkerState {
             return;
         };
 
-        self.cancel_flag.store(false, Ordering::SeqCst);
+        self.reset_cancellation();
 
         self.emitter
             .busy(true, format!("Decrypting: {}", display_name(&vault_path)));
@@ -1699,6 +1772,8 @@ impl WorkerState {
     }
 
     fn process_ready_watch_items(&mut self) {
+        if self.lock_requested.load(Ordering::SeqCst) { return; }
+        self.reset_cancellation();
         let now = Instant::now();
         let mut ready_items: Vec<(PathBuf, FileFingerprint)> = Vec::new();
         let mut drop_paths: Vec<PathBuf> = Vec::new();
@@ -1842,6 +1917,7 @@ impl WorkerState {
         ready_items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
         for (path, mut pre_fingerprint) in ready_items {
+            if self.lock_requested.load(Ordering::SeqCst) || self.cancel_flag.load(Ordering::SeqCst) { break; }
             let (output_dir, delete_mode) = match self.watcher.as_ref() {
                 Some(active) => (active.output_dir.clone(), active.delete_mode),
                 None => return,
@@ -1867,7 +1943,7 @@ impl WorkerState {
             let options = EncryptOptions {
                 delete_original: false,
                 delete_mode,
-                cancel: None,
+                cancel: Some(Arc::clone(&self.cancel_flag)),
             };
             let result = {
                 let Some(ks) = self.keystore.as_mut() else {
@@ -2114,6 +2190,61 @@ fn send_os_notification(_summary: &str, _body: &str) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_lock_discards_queued_work_without_resetting_cancellation() {
+        let tmp = TempDirGuard::new("lock_priority");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let urgent_lock = Arc::new(AtomicBool::new(true));
+        let mut state = WorkerState::new(tx, None, Arc::clone(&cancel), Arc::clone(&urgent_lock));
+        let (ks, _) = Keystore::initialize_with_params(&tmp.path().join("keystore.ffen.db"), "pass", crate::keystore::KdfParams::fast_for_test()).unwrap();
+        state.keystore = Some(ks);
+        let source = tmp.path().join("plain.txt");
+        fs::write(&source, b"keep me").unwrap();
+        let out = tmp.path().join("vaults");
+        assert!(!state.handle_command(WorkerCommand::EncryptPaths { paths: vec![source.clone()], output_dir: out.clone(), options: EncryptOptions::default() }));
+        assert!(state.keystore.is_none());
+        assert!(cancel.load(Ordering::SeqCst));
+        assert!(source.exists());
+        assert!(!out.exists());
+        state.handle_command(WorkerCommand::LockKeystore);
+        assert!(!urgent_lock.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn delayed_delete_refuses_modified_sources_changed_vault_and_unverified_paths() {
+        let tmp = TempDirGuard::new("delayed_delete_guard");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = WorkerState::new(tx, None, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (ks, _) = Keystore::initialize_with_params(&tmp.path().join("keystore.ffen.db"), "pass", crate::keystore::KdfParams::fast_for_test()).unwrap();
+        state.keystore = Some(ks);
+        let changed = tmp.path().join("changed.txt");
+        let vault_changed = tmp.path().join("vault_changed.txt");
+        let folder = tmp.path().join("folder");
+        let unrelated = tmp.path().join("unrelated.txt");
+        fs::write(&changed, b"before").unwrap();
+        fs::write(&vault_changed, b"keep me").unwrap();
+        fs::write(&unrelated, b"not encrypted").unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("old.txt"), b"old").unwrap();
+        let modified = fs::metadata(&changed).unwrap().modified().unwrap();
+        state.handle_encrypt_paths(vec![changed.clone(), vault_changed.clone(), folder.clone()], tmp.path().join("vaults"), EncryptOptions::default());
+        assert_eq!(state.pending_deletions.len(), 3);
+        // Same length and timestamp: content hashing must still catch this change.
+        fs::write(&changed, b"after!").unwrap();
+        OpenOptions::new().write(true).open(&changed).unwrap().set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+        fs::write(folder.join("new.txt"), b"not yet encrypted").unwrap();
+        let vault_path = state.pending_deletions.get(&vault_changed).unwrap().1.clone();
+        use std::io::Write;
+        OpenOptions::new().append(true).open(vault_path).unwrap().write_all(b"tampered").unwrap();
+        state.handle_delete_original_paths(vec![changed.clone(), vault_changed.clone(), folder.clone(), unrelated.clone()], OriginalDeleteMode::Permanent);
+        assert_eq!(fs::read(changed).unwrap(), b"after!");
+        assert!(vault_changed.exists());
+        assert!(folder.join("old.txt").exists());
+        assert!(folder.join("new.txt").exists());
+        assert!(unrelated.exists());
+    }
     use std::sync::atomic::AtomicUsize;
 
     struct TempDirGuard(PathBuf);

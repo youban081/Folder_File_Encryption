@@ -3,6 +3,7 @@ pub mod crypto;
 pub mod error;
 pub mod keystore;
 pub mod pipeline;
+mod secure_fs;
 pub mod ui;
 pub mod worker;
 
