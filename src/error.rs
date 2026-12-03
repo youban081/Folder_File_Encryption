@@ -66,7 +66,10 @@ pub(crate) struct OperationCancelled;
 
 impl From<std::io::Error> for FfenError {
     fn from(error: std::io::Error) -> Self {
-        if error.get_ref().is_some_and(|e| e.is::<OperationCancelled>()) {
+        if error
+            .get_ref()
+            .is_some_and(|e| e.is::<OperationCancelled>())
+        {
             Self::Cancelled
         } else {
             Self::Io(error)

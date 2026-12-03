@@ -127,18 +127,17 @@ pub struct VaultInspection {
 /// Returns `true` if `meta` (obtained via `symlink_metadata`) represents a symlink or
 /// Windows NTFS reparse point / junction that must never be traversed during deletion.
 fn is_reparse_point_or_symlink(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 /// Deletes an original file or directory according to `mode`.
@@ -369,21 +368,33 @@ impl SourceSnapshot {
     pub(crate) fn capture_with_cancel(path: &Path, cancel: Option<&AtomicBool>) -> Result<Self> {
         let meta = fs::symlink_metadata(path)?;
         if is_reparse_point_or_symlink(&meta) {
-            return Err(FfenError::InvalidPath("Source links cannot be deleted after encryption".into()));
+            return Err(FfenError::InvalidPath(
+                "Source links cannot be deleted after encryption".into(),
+            ));
         }
-        if meta.is_file() { Ok(Self::File(snapshot_single_file_with_cancel(path, cancel)?)) }
-        else if meta.is_dir() {
+        if meta.is_file() {
+            Ok(Self::File(snapshot_single_file_with_cancel(path, cancel)?))
+        } else if meta.is_dir() {
             let snapshot = snapshot_folder_with_cancel(path, cancel)?;
-            if snapshot.values().any(|v| matches!(v, DirEntrySnapshot::Other)) {
-                return Err(FfenError::InvalidPath("Source contains unsupported entries".into()));
+            if snapshot
+                .values()
+                .any(|v| matches!(v, DirEntrySnapshot::Other))
+            {
+                return Err(FfenError::InvalidPath(
+                    "Source contains unsupported entries".into(),
+                ));
             }
             Ok(Self::Folder(snapshot))
-        } else { Err(FfenError::InvalidPath("Unsupported source type".into())) }
+        } else {
+            Err(FfenError::InvalidPath("Unsupported source type".into()))
+        }
     }
 
     pub(crate) fn verify(&self, path: &Path, cancel: Option<&AtomicBool>) -> Result<()> {
         if Self::capture_with_cancel(path, cancel)? != *self {
-            return Err(FfenError::IntegrityCheckFailed("Original changed after encryption; deletion was refused".into()));
+            return Err(FfenError::IntegrityCheckFailed(
+                "Original changed after encryption; deletion was refused".into(),
+            ));
         }
         Ok(())
     }
@@ -395,13 +406,18 @@ pub(crate) fn hash_file_with_cancel(path: &Path, cancel: Option<&AtomicBool>) ->
     let mut buffer = zeroize::Zeroizing::new(vec![0u8; 256 * 1024]);
     loop {
         let n = file.read(&mut buffer)?;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         hash.update(&buffer[..n]);
     }
     Ok(hash.finalize().into())
 }
 
-fn snapshot_single_file_with_cancel(path: &Path, cancel: Option<&AtomicBool>) -> Result<FileSnapshot> {
+fn snapshot_single_file_with_cancel(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<FileSnapshot> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() || is_reparse_point_or_symlink(&meta) {
         return Err(FfenError::InvalidPath(format!(
@@ -573,7 +589,9 @@ struct TempDirGuard {
 struct CreatedOutputGuard(Option<PathBuf>);
 impl Drop for CreatedOutputGuard {
     fn drop(&mut self) {
-        if let Some(path) = &self.0 { let _ = fs::remove_dir(path); }
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_dir(path);
+        }
     }
 }
 
@@ -584,10 +602,14 @@ impl TempDirGuard {
     }
 
     fn new_in(root: &Path) -> Result<Self> {
-        Ok(Self { workspace: crate::secure_fs::PrivateWorkspace::new_in(root)? })
+        Ok(Self {
+            workspace: crate::secure_fs::PrivateWorkspace::new_in(root)?,
+        })
     }
 
-    fn path(&self) -> &Path { self.workspace.path() }
+    fn path(&self) -> &Path {
+        self.workspace.path()
+    }
 }
 
 /// Auto-dispatches encryption based on whether `src` is a file (2-layer) or directory (3-layer).
@@ -609,7 +631,9 @@ pub fn encrypt_path(
     })?;
 
     if is_reparse_point_or_symlink(&meta) {
-        return Err(FfenError::InvalidPath("Source links and junctions are unsupported".into()));
+        return Err(FfenError::InvalidPath(
+            "Source links and junctions are unsupported".into(),
+        ));
     }
     if meta.is_file() {
         encrypt_single_file(src, output_dir, keystore, options, progress)
@@ -705,10 +729,13 @@ pub fn encrypt_single_file(
         CipherSuite::Aes256Gcm,
         LayerKind::File,
         file_id,
-     options.cancel.as_deref())?;
+        options.cancel.as_deref(),
+    )?;
     let file_sha256_hex = hex::encode(file_stats.plaintext_sha256);
     if initial_snapshot.sha256 != file_stats.plaintext_sha256 {
-        return Err(FfenError::IntegrityCheckFailed("Source changed during encryption; original retained".into()));
+        return Err(FfenError::IntegrityCheckFailed(
+            "Source changed during encryption; original retained".into(),
+        ));
     }
 
     emit_progress(
@@ -767,7 +794,8 @@ pub fn encrypt_single_file(
         CipherSuite::Aes256Gcm,
         LayerKind::FolderContainer,
         folder_id,
-     options.cancel.as_deref())
+        options.cancel.as_deref(),
+    )
     .map_err(|e| attach_output_path_context(e, &vault_path))?;
 
     emit_progress(
@@ -782,7 +810,13 @@ pub fn encrypt_single_file(
     check_cancelled(&options.cancel)?;
     emit_progress(&progress, "verify", 0, 1, "Verifying vault integrity");
 
-    verify_encrypted_vault(tmp_vault.path(), &dek_key, folder_id, &folder_stats, options.cancel.as_deref())?;
+    verify_encrypted_vault(
+        tmp_vault.path(),
+        &dek_key,
+        folder_id,
+        &folder_stats,
+        options.cancel.as_deref(),
+    )?;
 
     emit_progress(&progress, "verify", 1, 1, "Vault integrity verified");
 
@@ -815,7 +849,12 @@ pub fn encrypt_single_file(
     // delete original if requested.
     let (original_deleted, original_delete_warning) =
         if let Some(mode) = options.effective_delete_mode() {
-            match verify_single_file_unchanged(src, &initial_snapshot, file_stats.plaintext_bytes, options.cancel.as_deref()) {
+            match verify_single_file_unchanged(
+                src,
+                &initial_snapshot,
+                file_stats.plaintext_bytes,
+                options.cancel.as_deref(),
+            ) {
                 Ok(()) => {
                     delete_original_path(src, mode)?;
                     (true, None)
@@ -893,7 +932,9 @@ pub fn encrypt_folder(
 
         let ft = entry.file_type();
         if is_reparse_point_or_symlink(&fs::symlink_metadata(entry_path)?) {
-            return Err(FfenError::InvalidPath("Source contains a link or reparse point".into()));
+            return Err(FfenError::InvalidPath(
+                "Source contains a link or reparse point".into(),
+            ));
         }
         if ft.is_file() {
             let meta = entry.metadata()?;
@@ -913,7 +954,10 @@ pub fn encrypt_folder(
             let rel_norm = normalize_relative_path(rel)?;
             candidate_dirs.push((entry_path.to_path_buf(), rel_norm));
         } else {
-            return Err(FfenError::InvalidPath(format!("Unsupported source entry: {}", entry_path.display())));
+            return Err(FfenError::InvalidPath(format!(
+                "Unsupported source entry: {}",
+                entry_path.display()
+            )));
         }
     }
 
@@ -1071,7 +1115,8 @@ pub fn encrypt_folder(
                     task.file_id,
                     crypto::DEFAULT_CHUNK_SIZE,
                     |_| {},
-                 options.cancel.as_deref())?;
+                    options.cancel.as_deref(),
+                )?;
                 (stats, EncryptedPayload::Memory(enc_buf))
             } else {
                 let enc_path = inner_dir.join(&enc_filename);
@@ -1087,16 +1132,21 @@ pub fn encrypt_folder(
                     task.file_id,
                     crypto::DEFAULT_CHUNK_SIZE,
                     |_| {},
-                 options.cancel.as_deref())?;
+                    options.cancel.as_deref(),
+                )?;
                 writer.flush()?;
                 (stats, EncryptedPayload::Disk(enc_path))
             };
 
             check_cancelled(&options.cancel)?;
 
-            if let Some(DirEntrySnapshot::File { sha256, .. }) = initial_snapshot.get(Path::new(&task.rel_path)) {
+            if let Some(DirEntrySnapshot::File { sha256, .. }) =
+                initial_snapshot.get(Path::new(&task.rel_path))
+            {
                 if stats.plaintext_sha256 != *sha256 {
-                    return Err(FfenError::IntegrityCheckFailed("Source changed during encryption; original retained".into()));
+                    return Err(FfenError::IntegrityCheckFailed(
+                        "Source changed during encryption; original retained".into(),
+                    ));
                 }
             }
             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1183,7 +1233,8 @@ pub fn encrypt_folder(
         CipherSuite::Aes256Gcm,
         LayerKind::FolderContainer,
         folder_id,
-     options.cancel.as_deref())?;
+        options.cancel.as_deref(),
+    )?;
     // Release in-memory Layer 1 buffers promptly before Layer 3 and verification.
     drop(tar_items);
     for item in &mut encrypted_files {
@@ -1238,7 +1289,8 @@ pub fn encrypt_folder(
         CipherSuite::XChaCha20Poly1305,
         LayerKind::OuterWrapper,
         outer_id,
-     options.cancel.as_deref())
+        options.cancel.as_deref(),
+    )
     .map_err(|e| attach_output_path_context(e, &vault_path))?;
 
     emit_progress(&progress, "layer3_outer", 1, 1, "Encrypted outer wrapper");
@@ -1247,7 +1299,13 @@ pub fn encrypt_folder(
     check_cancelled(&options.cancel)?;
     emit_progress(&progress, "verify", 0, 1, "Verifying vault integrity");
 
-    verify_encrypted_vault(tmp_vault.path(), &dek_outer_key, outer_id, &outer_stats, options.cancel.as_deref())?;
+    verify_encrypted_vault(
+        tmp_vault.path(),
+        &dek_outer_key,
+        outer_id,
+        &outer_stats,
+        options.cancel.as_deref(),
+    )?;
 
     emit_progress(&progress, "verify", 1, 1, "Vault integrity verified");
 
@@ -1333,7 +1391,11 @@ pub fn inspect_vault(vault_path: &Path, keystore: &Keystore) -> Result<VaultInsp
     inspect_vault_with_cancel(vault_path, keystore, None)
 }
 
-pub(crate) fn inspect_vault_with_cancel(vault_path: &Path, keystore: &Keystore, cancel: Option<&AtomicBool>) -> Result<VaultInspection> {
+pub(crate) fn inspect_vault_with_cancel(
+    vault_path: &Path,
+    keystore: &Keystore,
+    cancel: Option<&AtomicBool>,
+) -> Result<VaultInspection> {
     if !vault_path.is_file() {
         return Err(FfenError::InvalidPath(format!(
             "Vault file does not exist: {}",
@@ -1355,7 +1417,8 @@ pub(crate) fn inspect_vault_with_cancel(vault_path: &Path, keystore: &Keystore, 
                 &outer_unpacked_dir,
                 &dek_outer_key,
                 false,
-             cancel)?;
+                cancel,
+            )?;
 
             let outer_manifest_bytes = fs::read(outer_unpacked_dir.join(OUTER_MANIFEST_FILENAME))
                 .map_err(|e| {
@@ -1492,7 +1555,11 @@ fn decrypt_vault_internal(
     }
 
     let header = crypto::read_evault_header(vault_path)?;
-    let _output_guard = CreatedOutputGuard(if output_dir.exists() { None } else { Some(output_dir.to_path_buf()) });
+    let _output_guard = CreatedOutputGuard(if output_dir.exists() {
+        None
+    } else {
+        Some(output_dir.to_path_buf())
+    });
     create_output_dir(output_dir)?;
     let temp_dir = TempDirGuard::new_in(output_dir)?;
 
@@ -1633,8 +1700,13 @@ fn decrypt_folder_container(
     let dek_key = Key256::from_bytes(*dek_bytes);
 
     let inner_unpacked_dir = ctx.temp_root.join("inner_unpacked");
-    let mut unpacked_inmem =
-        decrypt_and_unpack_tar_flat(container_path, &inner_unpacked_dir, &dek_key, true, ctx.cancel.as_deref())?;
+    let mut unpacked_inmem = decrypt_and_unpack_tar_flat(
+        container_path,
+        &inner_unpacked_dir,
+        &dek_key,
+        true,
+        ctx.cancel.as_deref(),
+    )?;
 
     check_cancelled(ctx.cancel)?;
 
@@ -1791,11 +1863,20 @@ fn decrypt_folder_container(
                 EncryptedSource::Memory(bytes) => {
                     let mut reader = Cursor::new(bytes.as_slice());
                     let mut writer = create_private_file(&task.staged_path)?;
-                    crypto::decrypt_stream_with_cancel(&mut reader, &mut writer, &task.fek_key, |_| {}, ctx.cancel.as_deref())?
+                    crypto::decrypt_stream_with_cancel(
+                        &mut reader,
+                        &mut writer,
+                        &task.fek_key,
+                        |_| {},
+                        ctx.cancel.as_deref(),
+                    )?
                 }
-                EncryptedSource::Disk(enc_path) => {
-                    crypto::decrypt_file_with_cancel(enc_path, &task.staged_path, &task.fek_key, ctx.cancel.as_deref())?
-                }
+                EncryptedSource::Disk(enc_path) => crypto::decrypt_file_with_cancel(
+                    enc_path,
+                    &task.staged_path,
+                    &task.fek_key,
+                    ctx.cancel.as_deref(),
+                )?,
             };
 
             check_cancelled(ctx.cancel)?;
@@ -1865,7 +1946,11 @@ fn decrypt_folder_container(
     }
     // All staged plaintext must be durable before a single no-replace publication.
     for task in &tasks {
-        OpenOptions::new().read(true).write(true).open(&task.staged_path)?.sync_all()?;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&task.staged_path)?
+            .sync_all()?;
     }
     check_cancelled(ctx.cancel)?;
     crate::secure_fs::publish_new(&staged_path, &output_path)?;
@@ -2186,7 +2271,8 @@ fn pack_and_encrypt_tar<M: Serialize>(
             entry_id,
             crypto::DEFAULT_CHUNK_SIZE,
             |_| {},
-         cancel);
+            cancel,
+        );
         // Drop reader before joining so a consumer error unblocks the producer immediately.
         drop(pipe_reader);
 
@@ -2231,7 +2317,13 @@ fn decrypt_and_unpack_tar_flat(
 
     let (dec_res, unpack_res) = std::thread::scope(|s| {
         let dec_handle = s.spawn(move || -> Result<()> {
-            crypto::decrypt_stream_with_cancel(&mut src_reader, &mut pipe_writer, key, |_| {}, cancel)?;
+            crypto::decrypt_stream_with_cancel(
+                &mut src_reader,
+                &mut pipe_writer,
+                key,
+                |_| {},
+                cancel,
+            )?;
             pipe_writer.flush()?;
             Ok(())
         });
@@ -2532,15 +2624,20 @@ mod tests {
         let vaults = work.path().join("vaults");
         let out = work.path().join("out");
         fs::create_dir(&out).unwrap();
-        let enc = encrypt_path(&source, &vaults, &mut ks, &EncryptOptions::default(), None).unwrap();
+        let enc =
+            encrypt_path(&source, &vaults, &mut ks, &EncryptOptions::default(), None).unwrap();
         fs::write(out.join("secret.txt"), b"existing content").unwrap();
         assert!(decrypt_vault(&enc.vault_path, &out, &ks, None).is_err());
-        assert_eq!(fs::read(out.join("secret.txt")).unwrap(), b"existing content");
+        assert_eq!(
+            fs::read(out.join("secret.txt")).unwrap(),
+            b"existing content"
+        );
         assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
         let folder = work.path().join("documents");
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join("new.txt"), b"new").unwrap();
-        let enc = encrypt_path(&folder, &vaults, &mut ks, &EncryptOptions::default(), None).unwrap();
+        let enc =
+            encrypt_path(&folder, &vaults, &mut ks, &EncryptOptions::default(), None).unwrap();
         fs::create_dir(out.join("documents")).unwrap();
         // Even an empty existing destination must be preserved, never replaced.
         assert!(decrypt_vault(&enc.vault_path, &out, &ks, None).is_err());

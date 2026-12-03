@@ -1,9 +1,11 @@
 //! Background encryption/decryption worker and watch-folder automation thread.
 
 use std::collections::HashMap;
+use std::fs;
 #[cfg(not(windows))]
 use std::fs::File;
-use std::fs::{self, OpenOptions};
+#[cfg(any(windows, test))]
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -408,7 +410,8 @@ impl WorkerHandle {
         let handle = thread::Builder::new()
             .name("ffen-worker".to_string())
             .spawn(move || {
-                let mut state = WorkerState::new(evt_tx, on_event, worker_cancel_flag, worker_lock_requested);
+                let mut state =
+                    WorkerState::new(evt_tx, on_event, worker_cancel_flag, worker_lock_requested);
                 state.run(cmd_rx);
             })
             .expect("failed to spawn ffen-worker thread");
@@ -702,18 +705,34 @@ impl WorkerState {
         {
             self.lock_keystore(false);
             match &mut cmd {
-                WorkerCommand::InitializeKeystore { master_password, .. }
-                | WorkerCommand::UnlockKeystore { master_password, .. } => master_password.zeroize(),
-                WorkerCommand::RecoverKeystore { recovery_key, new_master_password, .. } => {
-                    recovery_key.zeroize(); new_master_password.zeroize();
+                WorkerCommand::InitializeKeystore {
+                    master_password, ..
                 }
-                WorkerCommand::ChangeMasterPassword { current_password, new_password } => {
-                    current_password.zeroize(); new_password.zeroize();
+                | WorkerCommand::UnlockKeystore {
+                    master_password, ..
+                } => master_password.zeroize(),
+                WorkerCommand::RecoverKeystore {
+                    recovery_key,
+                    new_master_password,
+                    ..
+                } => {
+                    recovery_key.zeroize();
+                    new_master_password.zeroize();
+                }
+                WorkerCommand::ChangeMasterPassword {
+                    current_password,
+                    new_password,
+                } => {
+                    current_password.zeroize();
+                    new_password.zeroize();
                 }
                 WorkerCommand::RotateRecoveryKey { current_password } => current_password.zeroize(),
                 _ => {}
             }
-            self.emitter.log(LogLevel::Warning, "Queued operation cancelled because a lock is pending");
+            self.emitter.log(
+                LogLevel::Warning,
+                "Queued operation cancelled because a lock is pending",
+            );
             return false;
         }
         match cmd {
@@ -1292,14 +1311,22 @@ impl WorkerState {
                     if should_prompt {
                         match deletion_snapshot.and_then(|snapshot| {
                             snapshot.verify(&path, Some(&self.cancel_flag))?;
-                            let digest = pipeline::hash_file_with_cancel(&vault_path_for_delete, Some(&self.cancel_flag))?;
+                            let digest = pipeline::hash_file_with_cancel(
+                                &vault_path_for_delete,
+                                Some(&self.cancel_flag),
+                            )?;
                             Ok((snapshot, digest))
                         }) {
                             Ok((snapshot, digest)) => {
-                                self.pending_deletions.insert(path.clone(), (snapshot, vault_path_for_delete, digest));
+                                self.pending_deletions.insert(
+                                    path.clone(),
+                                    (snapshot, vault_path_for_delete, digest),
+                                );
                                 prompt_delete_paths.push(path);
                             }
-                            Err(e) => self.emitter.log(LogLevel::Warning, format!("Original retained: {e}")),
+                            Err(e) => self
+                                .emitter
+                                .log(LogLevel::Warning, format!("Original retained: {e}")),
                         }
                     }
                     if let Some(ks) = self.keystore.as_ref() {
@@ -1349,16 +1376,27 @@ impl WorkerState {
 
         for path in paths {
             let Some((snapshot, vault_path, digest)) = self.pending_deletions.remove(&path) else {
-                self.emitter.error(format!("No verified encryption is pending for '{}'", path.display()));
+                self.emitter.error(format!(
+                    "No verified encryption is pending for '{}'",
+                    path.display()
+                ));
                 continue;
             };
-            if let Err(e) = snapshot.verify(&path, Some(&self.cancel_flag)).and_then(|()| {
-                if pipeline::hash_file_with_cancel(&vault_path, Some(&self.cancel_flag))? != digest {
-                    return Err(FfenError::IntegrityCheckFailed("Vault changed after encryption; original retained".into()));
-                }
-                Ok(())
-            }) {
-                self.emitter.error(format!("Original retained '{}': {e}", path.display()));
+            if let Err(e) = snapshot
+                .verify(&path, Some(&self.cancel_flag))
+                .and_then(|()| {
+                    if pipeline::hash_file_with_cancel(&vault_path, Some(&self.cancel_flag))?
+                        != digest
+                    {
+                        return Err(FfenError::IntegrityCheckFailed(
+                            "Vault changed after encryption; original retained".into(),
+                        ));
+                    }
+                    Ok(())
+                })
+            {
+                self.emitter
+                    .error(format!("Original retained '{}': {e}", path.display()));
                 continue;
             }
             match fs::symlink_metadata(&path) {
@@ -1772,7 +1810,9 @@ impl WorkerState {
     }
 
     fn process_ready_watch_items(&mut self) {
-        if self.lock_requested.load(Ordering::SeqCst) { return; }
+        if self.lock_requested.load(Ordering::SeqCst) {
+            return;
+        }
         self.reset_cancellation();
         let now = Instant::now();
         let mut ready_items: Vec<(PathBuf, FileFingerprint)> = Vec::new();
@@ -1917,7 +1957,10 @@ impl WorkerState {
         ready_items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
         for (path, mut pre_fingerprint) in ready_items {
-            if self.lock_requested.load(Ordering::SeqCst) || self.cancel_flag.load(Ordering::SeqCst) { break; }
+            if self.lock_requested.load(Ordering::SeqCst) || self.cancel_flag.load(Ordering::SeqCst)
+            {
+                break;
+            }
             let (output_dir, delete_mode) = match self.watcher.as_ref() {
                 Some(active) => (active.output_dir.clone(), active.delete_mode),
                 None => return,
@@ -2198,12 +2241,21 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(true));
         let urgent_lock = Arc::new(AtomicBool::new(true));
         let mut state = WorkerState::new(tx, None, Arc::clone(&cancel), Arc::clone(&urgent_lock));
-        let (ks, _) = Keystore::initialize_with_params(&tmp.path().join("keystore.ffen.db"), "pass", crate::keystore::KdfParams::fast_for_test()).unwrap();
+        let (ks, _) = Keystore::initialize_with_params(
+            &tmp.path().join("keystore.ffen.db"),
+            "pass",
+            crate::keystore::KdfParams::fast_for_test(),
+        )
+        .unwrap();
         state.keystore = Some(ks);
         let source = tmp.path().join("plain.txt");
         fs::write(&source, b"keep me").unwrap();
         let out = tmp.path().join("vaults");
-        assert!(!state.handle_command(WorkerCommand::EncryptPaths { paths: vec![source.clone()], output_dir: out.clone(), options: EncryptOptions::default() }));
+        assert!(!state.handle_command(WorkerCommand::EncryptPaths {
+            paths: vec![source.clone()],
+            output_dir: out.clone(),
+            options: EncryptOptions::default()
+        }));
         assert!(state.keystore.is_none());
         assert!(cancel.load(Ordering::SeqCst));
         assert!(source.exists());
@@ -2216,8 +2268,18 @@ mod tests {
     fn delayed_delete_refuses_modified_sources_changed_vault_and_unverified_paths() {
         let tmp = TempDirGuard::new("delayed_delete_guard");
         let (tx, _rx) = crossbeam_channel::unbounded();
-        let mut state = WorkerState::new(tx, None, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let (ks, _) = Keystore::initialize_with_params(&tmp.path().join("keystore.ffen.db"), "pass", crate::keystore::KdfParams::fast_for_test()).unwrap();
+        let mut state = WorkerState::new(
+            tx,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (ks, _) = Keystore::initialize_with_params(
+            &tmp.path().join("keystore.ffen.db"),
+            "pass",
+            crate::keystore::KdfParams::fast_for_test(),
+        )
+        .unwrap();
         state.keystore = Some(ks);
         let changed = tmp.path().join("changed.txt");
         let vault_changed = tmp.path().join("vault_changed.txt");
@@ -2229,16 +2291,43 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join("old.txt"), b"old").unwrap();
         let modified = fs::metadata(&changed).unwrap().modified().unwrap();
-        state.handle_encrypt_paths(vec![changed.clone(), vault_changed.clone(), folder.clone()], tmp.path().join("vaults"), EncryptOptions::default());
+        state.handle_encrypt_paths(
+            vec![changed.clone(), vault_changed.clone(), folder.clone()],
+            tmp.path().join("vaults"),
+            EncryptOptions::default(),
+        );
         assert_eq!(state.pending_deletions.len(), 3);
         // Same length and timestamp: content hashing must still catch this change.
         fs::write(&changed, b"after!").unwrap();
-        OpenOptions::new().write(true).open(&changed).unwrap().set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&changed)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
         fs::write(folder.join("new.txt"), b"not yet encrypted").unwrap();
-        let vault_path = state.pending_deletions.get(&vault_changed).unwrap().1.clone();
+        let vault_path = state
+            .pending_deletions
+            .get(&vault_changed)
+            .unwrap()
+            .1
+            .clone();
         use std::io::Write;
-        OpenOptions::new().append(true).open(vault_path).unwrap().write_all(b"tampered").unwrap();
-        state.handle_delete_original_paths(vec![changed.clone(), vault_changed.clone(), folder.clone(), unrelated.clone()], OriginalDeleteMode::Permanent);
+        OpenOptions::new()
+            .append(true)
+            .open(vault_path)
+            .unwrap()
+            .write_all(b"tampered")
+            .unwrap();
+        state.handle_delete_original_paths(
+            vec![
+                changed.clone(),
+                vault_changed.clone(),
+                folder.clone(),
+                unrelated.clone(),
+            ],
+            OriginalDeleteMode::Permanent,
+        );
         assert_eq!(fs::read(changed).unwrap(), b"after!");
         assert!(vault_changed.exists());
         assert!(folder.join("old.txt").exists());

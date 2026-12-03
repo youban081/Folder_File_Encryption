@@ -792,12 +792,19 @@ impl Keystore {
     pub fn export_backup(&self, dest: &Path) -> Result<()> {
         self.ensure_unlocked()?;
         if same_file_path(&self.path, dest)? {
-            return Err(FfenError::Keystore("Backup must use a different path".into()));
+            return Err(FfenError::Keystore(
+                "Backup must use a different path".into(),
+            ));
         }
         let _source_lock = lock_destination(&self.path)?;
-        let revision = self.revision.lock().map_err(|_| FfenError::Keystore("Keystore revision lock poisoned".into()))?;
+        let revision = self
+            .revision
+            .lock()
+            .map_err(|_| FfenError::Keystore("Keystore revision lock poisoned".into()))?;
         if Some(Sha256::digest(fs::read(&self.path)?).into()) != *revision {
-            return Err(FfenError::Keystore("Keystore changed in another instance; reload before exporting a backup".into()));
+            return Err(FfenError::Keystore(
+                "Keystore changed in another instance; reload before exporting a backup".into(),
+            ));
         }
         let envelope_bytes = self.build_envelope_bytes()?;
         let _lock = lock_destination(dest)?;
@@ -831,9 +838,10 @@ impl Keystore {
     pub fn save(&self) -> Result<()> {
         self.ensure_unlocked()?;
         let _lock = lock_destination(&self.path)?;
-        let mut revision = self.revision.lock().map_err(|_| {
-            FfenError::Keystore("Keystore revision lock poisoned".into())
-        })?;
+        let mut revision = self
+            .revision
+            .lock()
+            .map_err(|_| FfenError::Keystore("Keystore revision lock poisoned".into()))?;
         let current = match fs::read(&self.path) {
             Ok(raw) => Some(Sha256::digest(raw).into()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -841,7 +849,8 @@ impl Keystore {
         };
         if current != *revision {
             return Err(FfenError::Keystore(
-                "Keystore changed in another instance. Lock and unlock it again before saving.".into(),
+                "Keystore changed in another instance. Lock and unlock it again before saving."
+                    .into(),
             ));
         }
         let envelope_bytes = self.build_envelope_bytes()?;
@@ -1093,8 +1102,14 @@ fn lock_destination(path: &Path) -> Result<fs::File> {
             return Err(FfenError::Keystore("Unsafe keystore lock path".into()));
         }
     }
-    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path)?;
-    file.try_lock().map_err(|e| FfenError::Keystore(format!("Keystore is in use: {e}")))?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    file.try_lock()
+        .map_err(|e| FfenError::Keystore(format!("Keystore is in use: {e}")))?;
     Ok(file)
 }
 
@@ -1104,7 +1119,9 @@ fn same_file_path(a: &Path, b: &Path) -> Result<bool> {
         for component in std::path::absolute(path)?.components() {
             match component {
                 std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => { result.pop(); }
+                std::path::Component::ParentDir => {
+                    result.pop();
+                }
                 _ => result.push(component.as_os_str()),
             }
         }
@@ -1113,9 +1130,14 @@ fn same_file_path(a: &Path, b: &Path) -> Result<bool> {
     let a = normalize(a)?;
     let b = normalize(b)?;
     #[cfg(windows)]
-    { Ok(a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())) }
+    {
+        Ok(a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy()))
+    }
     #[cfg(not(windows))]
-    { Ok(a == b) }
+    {
+        Ok(a == b)
+    }
 }
 
 fn format_recovery_key(bytes: &[u8; KEY_LEN]) -> String {
@@ -1240,26 +1262,36 @@ mod tests {
     fn stale_instance_cannot_overwrite_new_keys_or_password() {
         let tmp = TempDirGuard::new("stale_writer");
         let path = tmp.db_path();
-        let (mut first, _) = Keystore::initialize_with_params(&path, "old", KdfParams::fast_for_test()).unwrap();
+        let (mut first, _) =
+            Keystore::initialize_with_params(&path, "old", KdfParams::fast_for_test()).unwrap();
         let mut stale = Keystore::unlock(&path, "old").unwrap();
-        let (id, key) = first.generate_and_store_key(KeyEntryKind::File, "AES-256-GCM", "new", None, None).unwrap();
+        let (id, key) = first
+            .generate_and_store_key(KeyEntryKind::File, "AES-256-GCM", "new", None, None)
+            .unwrap();
         let disk = fs::read(&path).unwrap();
         assert!(stale.save().is_err());
-        assert!(stale.export_backup(&tmp.0.join("stale-backup.ffen.db")).is_err());
+        assert!(stale
+            .export_backup(&tmp.0.join("stale-backup.ffen.db"))
+            .is_err());
         assert_eq!(fs::read(&path).unwrap(), disk);
-        assert!(stale.change_master_password("old", "stale-password").is_err());
+        assert!(stale
+            .change_master_password("old", "stale-password")
+            .is_err());
         first.change_master_password("old", "new-password").unwrap();
         let reloaded = Keystore::unlock(&path, "new-password").unwrap();
         assert_eq!(*reloaded.get_key(id).unwrap(), *key);
         assert!(Keystore::unlock(&path, "stale-password").is_err());
-        assert!(Keystore::initialize_with_params(&path, "replace", KdfParams::fast_for_test()).is_err());
+        assert!(
+            Keystore::initialize_with_params(&path, "replace", KdfParams::fast_for_test()).is_err()
+        );
     }
 
     #[test]
     fn destination_lock_blocks_save_and_import_without_touching_database() {
         let tmp = TempDirGuard::new("writer_lock");
         let path = tmp.db_path();
-        let (ks, _) = Keystore::initialize_with_params(&path, "pass", KdfParams::fast_for_test()).unwrap();
+        let (ks, _) =
+            Keystore::initialize_with_params(&path, "pass", KdfParams::fast_for_test()).unwrap();
         let backup = tmp.0.join("backup.ffen.db");
         ks.export_backup(&backup).unwrap();
         let before = fs::read(&path).unwrap();
@@ -1283,7 +1315,10 @@ mod tests {
         let path = tmp.db_path();
         let lock = lock_destination(&path).unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "keystore::tests::destination_lock_is_enforced_across_processes"])
+            .args([
+                "--exact",
+                "keystore::tests::destination_lock_is_enforced_across_processes",
+            ])
             .env(PROBE, &path)
             .status()
             .unwrap();

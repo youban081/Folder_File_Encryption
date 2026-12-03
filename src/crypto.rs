@@ -25,7 +25,9 @@ pub(crate) struct CancellableReader<'a, R> {
 }
 
 impl<'a, R> CancellableReader<'a, R> {
-    pub(crate) fn new(inner: R, cancel: Option<&'a AtomicBool>) -> Self { Self { inner, cancel } }
+    pub(crate) fn new(inner: R, cancel: Option<&'a AtomicBool>) -> Self {
+        Self { inner, cancel }
+    }
 }
 
 impl<R: Read> Read for CancellableReader<'_, R> {
@@ -39,35 +41,91 @@ impl<R: Read> Read for CancellableReader<'_, R> {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encrypt_stream_with_cancel<R: Read, W: Write, F: FnMut(u64)>(
-    reader: &mut R, writer: &mut W, key: &Key256, cipher: CipherSuite,
-    layer: LayerKind, id: Uuid, chunk_size: u32, progress: F, cancel: Option<&AtomicBool>,
+    reader: &mut R,
+    writer: &mut W,
+    key: &Key256,
+    cipher: CipherSuite,
+    layer: LayerKind,
+    id: Uuid,
+    chunk_size: u32,
+    progress: F,
+    cancel: Option<&AtomicBool>,
 ) -> Result<EncryptStats> {
-    encrypt_stream(&mut CancellableReader::new(reader, cancel), writer, key, cipher, layer, id, chunk_size, progress)
+    encrypt_stream(
+        &mut CancellableReader::new(reader, cancel),
+        writer,
+        key,
+        cipher,
+        layer,
+        id,
+        chunk_size,
+        progress,
+    )
 }
 
 pub(crate) fn decrypt_stream_with_cancel<R: Read, W: Write, F: FnMut(u64)>(
-    reader: &mut R, writer: &mut W, key: &Key256, progress: F, cancel: Option<&AtomicBool>,
+    reader: &mut R,
+    writer: &mut W,
+    key: &Key256,
+    progress: F,
+    cancel: Option<&AtomicBool>,
 ) -> Result<DecryptStats> {
-    decrypt_stream(&mut CancellableReader::new(reader, cancel), writer, key, progress)
+    decrypt_stream(
+        &mut CancellableReader::new(reader, cancel),
+        writer,
+        key,
+        progress,
+    )
 }
 
-pub(crate) fn verify_file_with_cancel(path: &Path, key: &Key256, cancel: Option<&AtomicBool>) -> Result<DecryptStats> {
+pub(crate) fn verify_file_with_cancel(
+    path: &Path,
+    key: &Key256,
+    cancel: Option<&AtomicBool>,
+) -> Result<DecryptStats> {
     let mut reader = CancellableReader::new(BufReader::new(File::open(path)?), cancel);
     verify_stream(&mut reader, key)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encrypt_file_with_cancel(src: &Path, dst: &Path, key: &Key256, cipher: CipherSuite, layer: LayerKind, id: Uuid, cancel: Option<&AtomicBool>) -> Result<EncryptStats> {
+pub(crate) fn encrypt_file_with_cancel(
+    src: &Path,
+    dst: &Path,
+    key: &Key256,
+    cipher: CipherSuite,
+    layer: LayerKind,
+    id: Uuid,
+    cancel: Option<&AtomicBool>,
+) -> Result<EncryptStats> {
     let mut reader = CancellableReader::new(BufReader::new(File::open(src)?), cancel);
     let mut writer = BufWriter::new(File::create(dst)?);
-    let stats = encrypt_stream(&mut reader, &mut writer, key, cipher, layer, id, DEFAULT_CHUNK_SIZE, |_| {})?;
+    let stats = encrypt_stream(
+        &mut reader,
+        &mut writer,
+        key,
+        cipher,
+        layer,
+        id,
+        DEFAULT_CHUNK_SIZE,
+        |_| {},
+    )?;
     writer.flush()?;
     Ok(stats)
 }
 
-pub(crate) fn decrypt_file_with_cancel(src: &Path, dst: &Path, key: &Key256, cancel: Option<&AtomicBool>) -> Result<DecryptStats> {
+pub(crate) fn decrypt_file_with_cancel(
+    src: &Path,
+    dst: &Path,
+    key: &Key256,
+    cancel: Option<&AtomicBool>,
+) -> Result<DecryptStats> {
     let mut reader = CancellableReader::new(BufReader::new(File::open(src)?), cancel);
-    let mut writer = BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?);
+    let mut writer = BufWriter::new(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)?,
+    );
     let stats = decrypt_stream(&mut reader, &mut writer, key, |_| {})?;
     writer.flush()?;
     Ok(stats)
@@ -819,13 +877,39 @@ mod tests {
             let payload = vec![42u8; 8192];
             let cancel = AtomicBool::new(false);
             let mut encrypted = Vec::new();
-            let result = encrypt_stream_with_cancel(&mut Cursor::new(&payload), &mut encrypted, &key, cipher, LayerKind::File, Uuid::new_v4(), 1024, |_| cancel.store(true, Ordering::SeqCst), Some(&cancel));
+            let result = encrypt_stream_with_cancel(
+                &mut Cursor::new(&payload),
+                &mut encrypted,
+                &key,
+                cipher,
+                LayerKind::File,
+                Uuid::new_v4(),
+                1024,
+                |_| cancel.store(true, Ordering::SeqCst),
+                Some(&cancel),
+            );
             assert!(matches!(result, Err(FfenError::Cancelled)));
             encrypted.clear();
-            encrypt_stream(&mut Cursor::new(&payload), &mut encrypted, &key, cipher, LayerKind::File, Uuid::new_v4(), 1024, |_| {}).unwrap();
+            encrypt_stream(
+                &mut Cursor::new(&payload),
+                &mut encrypted,
+                &key,
+                cipher,
+                LayerKind::File,
+                Uuid::new_v4(),
+                1024,
+                |_| {},
+            )
+            .unwrap();
             cancel.store(false, Ordering::SeqCst);
             let mut plaintext = Vec::new();
-            let result = decrypt_stream_with_cancel(&mut Cursor::new(&encrypted), &mut plaintext, &key, |_| cancel.store(true, Ordering::SeqCst), Some(&cancel));
+            let result = decrypt_stream_with_cancel(
+                &mut Cursor::new(&encrypted),
+                &mut plaintext,
+                &key,
+                |_| cancel.store(true, Ordering::SeqCst),
+                Some(&cancel),
+            );
             assert!(matches!(result, Err(FfenError::Cancelled)));
             assert!(plaintext.len() < payload.len());
         }
