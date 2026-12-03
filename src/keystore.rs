@@ -76,6 +76,19 @@ pub struct VaultSummary {
     pub child_count: usize,
 }
 
+/// Minimum accepted Argon2id memory cost in KiB (16 MiB) to prevent weak-KDF downgrade attacks.
+pub const MIN_ARGON2_M_COST: u32 = 16_384;
+/// Maximum accepted Argon2id memory cost in KiB (1 GiB) to prevent OOM DoS via tampered keystores.
+pub const MAX_ARGON2_M_COST: u32 = 1_048_576;
+/// Minimum accepted Argon2id time cost (iterations).
+pub const MIN_ARGON2_T_COST: u32 = 2;
+/// Maximum accepted Argon2id time cost (iterations).
+pub const MAX_ARGON2_T_COST: u32 = 32;
+/// Minimum accepted Argon2id parallelism (lanes).
+pub const MIN_ARGON2_P_COST: u32 = 1;
+/// Maximum accepted Argon2id parallelism (lanes).
+pub const MAX_ARGON2_P_COST: u32 = 16;
+
 /// Argon2id KDF cost parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KdfParams {
@@ -98,13 +111,43 @@ impl Default for KdfParams {
 }
 
 impl KdfParams {
-    /// Lightweight Argon2id parameters for fast unit tests.
+    /// Validates that Argon2id parameters meet minimum security thresholds and stay within
+    /// safe upper bounds against resource-exhaustion attacks.
+    pub fn validate(&self) -> Result<()> {
+        if self.m_cost < MIN_ARGON2_M_COST || self.m_cost > MAX_ARGON2_M_COST {
+            return Err(FfenError::Kdf(format!(
+                "Argon2id m_cost ({} KiB) is out of allowed range [{MIN_ARGON2_M_COST}, {MAX_ARGON2_M_COST}]",
+                self.m_cost
+            )));
+        }
+        if self.t_cost < MIN_ARGON2_T_COST || self.t_cost > MAX_ARGON2_T_COST {
+            return Err(FfenError::Kdf(format!(
+                "Argon2id t_cost ({}) is out of allowed range [{MIN_ARGON2_T_COST}, {MAX_ARGON2_T_COST}]",
+                self.t_cost
+            )));
+        }
+        if self.p_cost < MIN_ARGON2_P_COST || self.p_cost > MAX_ARGON2_P_COST {
+            return Err(FfenError::Kdf(format!(
+                "Argon2id p_cost ({}) is out of allowed range [{MIN_ARGON2_P_COST}, {MAX_ARGON2_P_COST}]",
+                self.p_cost
+            )));
+        }
+        if self.m_cost < self.p_cost.saturating_mul(8) {
+            return Err(FfenError::Kdf(format!(
+                "Argon2id m_cost ({}) must be at least 8 * p_cost ({})",
+                self.m_cost, self.p_cost
+            )));
+        }
+        Ok(())
+    }
+
+    /// Lightweight Argon2id parameters (at the minimum valid security floor) for fast unit tests.
     #[cfg(test)]
     pub fn fast_for_test() -> Self {
         Self {
-            m_cost: 4096,
-            t_cost: 1,
-            p_cost: 1,
+            m_cost: MIN_ARGON2_M_COST,
+            t_cost: MIN_ARGON2_T_COST,
+            p_cost: MIN_ARGON2_P_COST,
         }
     }
 }
@@ -806,6 +849,7 @@ fn derive_kek(
     salt: &[u8; SALT_LEN],
     kdf_params: KdfParams,
 ) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    kdf_params.validate()?;
     let params = Params::new(
         kdf_params.m_cost,
         kdf_params.t_cost,
@@ -909,6 +953,13 @@ fn parse_envelope(bytes: &[u8]) -> Result<KeystoreEnvelope> {
             envelope.magic
         )));
     }
+
+    let kdf_params = KdfParams {
+        m_cost: envelope.argon2_m_cost,
+        t_cost: envelope.argon2_t_cost,
+        p_cost: envelope.argon2_p_cost,
+    };
+    kdf_params.validate()?;
 
     Ok(envelope)
 }
@@ -1656,11 +1707,7 @@ mod tests {
     fn rotate_recovery_key_invalidates_old_and_allows_recovery_with_new() {
         let dir = TempDirGuard::new("rotate_rk");
         let db_path = dir.db_path();
-        let kdf = KdfParams {
-            m_cost: 4096,
-            t_cost: 1,
-            p_cost: 1,
-        };
+        let kdf = KdfParams::fast_for_test();
 
         let (mut ks, old_rk) =
             Keystore::initialize_with_params(&db_path, "master-pass-123", kdf)
@@ -1688,5 +1735,56 @@ mod tests {
         let recovered = Keystore::unlock_with_recovery_key(&db_path, &new_rk, "reset-pass-456")
             .expect("recover with new key");
         assert!(recovered.is_unlocked());
+    }
+
+    #[test]
+    fn rejects_weak_and_excessive_argon2_params() {
+        let dir = TempDirGuard::new("kdf_bounds");
+        let db_path = dir.db_path();
+
+        // Direct initialization must reject weak or excessive parameters.
+        let invalid_cases = [
+            KdfParams { m_cost: 4096, t_cost: 3, p_cost: 1 },
+            KdfParams { m_cost: 65_536, t_cost: 1, p_cost: 1 },
+            KdfParams { m_cost: 65_536, t_cost: 3, p_cost: 0 },
+            KdfParams { m_cost: MAX_ARGON2_M_COST + 1, t_cost: 3, p_cost: 1 },
+            KdfParams { m_cost: 65_536, t_cost: MAX_ARGON2_T_COST + 1, p_cost: 1 },
+            KdfParams { m_cost: 65_536, t_cost: 3, p_cost: MAX_ARGON2_P_COST + 1 },
+        ];
+        for bad in invalid_cases {
+            assert!(
+                matches!(bad.validate(), Err(FfenError::Kdf(_))),
+                "expected Kdf error for {bad:?}"
+            );
+            assert!(
+                matches!(
+                    Keystore::initialize_with_params(&db_path, "pw-12345678", bad),
+                    Err(FfenError::Kdf(_))
+                ),
+                "initialize_with_params must reject {bad:?}"
+            );
+        }
+
+        // Create a valid keystore, then tamper with its on-disk JSON Argon2 parameters.
+        let (ks, rk) =
+            Keystore::initialize_with_params(&db_path, "valid-pass-123", KdfParams::fast_for_test())
+                .expect("init valid keystore");
+        drop(ks);
+
+        let raw = fs::read_to_string(&db_path).expect("read envelope");
+        let mut json: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
+        json["argon2_m_cost"] = serde_json::json!(64);
+        json["argon2_t_cost"] = serde_json::json!(1);
+        fs::write(&db_path, serde_json::to_vec_pretty(&json).expect("serialize"))
+            .expect("write tampered");
+
+        assert!(matches!(
+            Keystore::unlock(&db_path, "valid-pass-123"),
+            Err(FfenError::Kdf(_))
+        ));
+        assert!(matches!(
+            Keystore::unlock_with_recovery_key(&db_path, &rk, "new-pass-456"),
+            Err(FfenError::Kdf(_))
+        ));
     }
 }

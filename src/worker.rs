@@ -1,16 +1,19 @@
 //! Background encryption/decryption worker and watch-folder automation thread.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+#[cfg(not(windows))]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{self, after, never, select, Receiver, Sender};
 use notify::event::{ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
@@ -21,8 +24,12 @@ use crate::pipeline::{
     self, DecryptResult, EncryptOptions, EncryptResult, PipelineProgress, VaultInspection,
 };
 
-/// Minimum quiet period after the last filesystem event before auto-encrypting a watched item.
-const WATCH_DEBOUNCE: Duration = Duration::from_millis(400);
+/// Minimum quiet period between consecutive stability checks for a watched item.
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// Number of consecutive unchanged stability checks required before auto-encrypting.
+/// (3 * 500ms = 1.5s of quiet stability for both files and folders.)
+const WATCH_REQUIRED_STABLE_CHECKS: u8 = 3;
 
 /// Polling interval floor used only while there are already-due pending watch items.
 const WATCH_TICK: Duration = Duration::from_millis(50);
@@ -34,11 +41,14 @@ const PROGRESS_THROTTLE: Duration = Duration::from_millis(50);
 /// Cooldown window to avoid re-processing the same watched path from trailing OS events.
 const WATCH_RECENT_COOLDOWN: Duration = Duration::from_secs(5);
 
-/// Maximum number of stability re-checks if a watched file is still being written or locked.
-const WATCH_MAX_STABILITY_RETRIES: u8 = 10;
+/// Maximum number of unstable re-checks if a watched file or folder is still being written or locked.
+const WATCH_MAX_STABILITY_RETRIES: u8 = 60;
 
 /// File extensions ignored by the watch-folder engine (lowercase, without leading dot).
 const IGNORED_EXTENSIONS: &[&str] = &["ffen", "evault", "enc", "tmp", "part", "crdownload"];
+
+/// Temporary/in-progress transfer extensions that indicate a folder is still being populated.
+const IN_PROGRESS_EXTENSIONS: &[&str] = &["tmp", "part", "crdownload"];
 
 /// Severity level for structured worker log messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,10 +342,24 @@ impl EventEmitter {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WatchStabilitySnapshot {
+    File {
+        size: u64,
+        modified: Option<SystemTime>,
+    },
+    Dir {
+        entry_count: usize,
+        total_bytes: u64,
+        digest: [u8; 32],
+    },
+}
+
 #[derive(Debug, Clone)]
 struct PendingWatchItem {
     last_event: Instant,
-    last_size: Option<u64>,
+    last_snapshot: Option<WatchStabilitySnapshot>,
+    stable_checks: u8,
     retries: u8,
 }
 
@@ -1012,7 +1036,8 @@ impl WorkerState {
 
             match result {
                 Ok(enc_res) => {
-                    let should_prompt = !enc_res.original_deleted;
+                    let should_prompt =
+                        !enc_res.original_deleted && enc_res.original_delete_warning.is_none();
                     self.emitter.log(
                         LogLevel::Success,
                         format!(
@@ -1023,6 +1048,9 @@ impl WorkerState {
                             enc_res.file_count
                         ),
                     );
+                    if let Some(warning) = &enc_res.original_delete_warning {
+                        self.emitter.log(LogLevel::Warning, warning.clone());
+                    }
                     self.emitter.emit(WorkerEvent::EncryptCompleted(enc_res));
                     if should_prompt {
                         prompt_delete_paths.push(path);
@@ -1342,12 +1370,16 @@ impl WorkerState {
                 for entry in walkdir::WalkDir::new(&watch_dir).min_depth(1).into_iter().flatten() {
                     let p = entry.path().to_path_buf();
                     if entry.file_type().is_file() && !should_ignore_watch_path(&p, &active) {
-                        let size = entry.metadata().ok().map(|m| m.len());
+                        let snap = entry
+                            .metadata()
+                            .ok()
+                            .map(|m| capture_watch_file_snapshot(&m));
                         active.pending.insert(
                             p,
                             PendingWatchItem {
                                 last_event: due_time,
-                                last_size: size,
+                                last_snapshot: snap,
+                                stable_checks: 0,
                                 retries: 0,
                             },
                         );
@@ -1358,16 +1390,21 @@ impl WorkerState {
                 for entry in rd.flatten() {
                     let p = entry.path();
                     if !should_ignore_watch_path(&p, &active) {
-                        let size = entry
-                            .metadata()
-                            .ok()
-                            .filter(|m| m.is_file())
-                            .map(|m| m.len());
+                        let snap = entry.metadata().ok().and_then(|m| {
+                            if m.is_file() {
+                                Some(capture_watch_file_snapshot(&m))
+                            } else if m.is_dir() {
+                                capture_watch_dir_snapshot(&p).map(|(s, _)| s)
+                            } else {
+                                None
+                            }
+                        });
                         active.pending.insert(
                             p,
                             PendingWatchItem {
                                 last_event: due_time,
-                                last_size: size,
+                                last_snapshot: snap,
+                                stable_checks: 0,
                                 retries: 0,
                             },
                         );
@@ -1455,8 +1492,8 @@ impl WorkerState {
                 continue;
             }
 
-            let size = if meta.is_file() {
-                Some(meta.len())
+            let snapshot = if meta.is_file() {
+                Some(capture_watch_file_snapshot(&meta))
             } else {
                 None
             };
@@ -1466,12 +1503,14 @@ impl WorkerState {
                 .entry(raw_path)
                 .and_modify(|item| {
                     item.last_event = now;
-                    item.last_size = size;
+                    item.last_snapshot = snapshot.clone();
+                    item.stable_checks = 0;
                     item.retries = 0;
                 })
                 .or_insert(PendingWatchItem {
                     last_event: now,
-                    last_size: size,
+                    last_snapshot: snapshot,
+                    stable_checks: 0,
                     retries: 0,
                 });
         }
@@ -1481,7 +1520,9 @@ impl WorkerState {
         let now = Instant::now();
         let mut ready_items: Vec<(PathBuf, FileFingerprint)> = Vec::new();
         let mut drop_paths: Vec<PathBuf> = Vec::new();
-        let mut defer_updates: Vec<(PathBuf, Option<u64>)> = Vec::new();
+        let mut timeout_warnings: Vec<PathBuf> = Vec::new();
+        let mut defer_updates: Vec<(PathBuf, Option<WatchStabilitySnapshot>, u8, bool)> =
+            Vec::new();
 
         if let Some(active) = self.watcher.as_mut() {
             // Prune expired cooldown entries.
@@ -1509,40 +1550,80 @@ impl WorkerState {
                 };
 
                 if meta.is_file() {
-                    let current_size = meta.len();
-                    let size_changed = item.last_size.map(|s| s != current_size).unwrap_or(false);
-                    let readable = File::open(path).is_ok();
+                    let current_snapshot = capture_watch_file_snapshot(&meta);
+                    let unlocked = is_file_unlocked_for_read(path);
+                    let unchanged = item.last_snapshot.as_ref() == Some(&current_snapshot);
 
-                    if size_changed || !readable {
-                        if item.retries >= WATCH_MAX_STABILITY_RETRIES {
-                            drop_paths.push(path.clone());
+                    if unlocked && unchanged {
+                        let next_stable = item.stable_checks.saturating_add(1);
+                        if next_stable >= WATCH_REQUIRED_STABLE_CHECKS {
+                            ready_items.push((
+                                path.clone(),
+                                FileFingerprint {
+                                    size: meta.len(),
+                                    modified: meta.modified().ok(),
+                                    processed_at: now,
+                                },
+                            ));
                         } else {
-                            defer_updates.push((path.clone(), Some(current_size)));
+                            defer_updates.push((
+                                path.clone(),
+                                Some(current_snapshot),
+                                next_stable,
+                                false,
+                            ));
                         }
-                        continue;
-                    }
-                    ready_items.push((
-                        path.clone(),
-                        FileFingerprint {
-                            size: current_size,
-                            modified: meta.modified().ok(),
-                            processed_at: now,
-                        },
-                    ));
-                } else if meta.is_dir() {
-                    if fs::read_dir(path).is_ok() {
-                        ready_items.push((
-                            path.clone(),
-                            FileFingerprint {
-                                size: 0,
-                                modified: meta.modified().ok(),
-                                processed_at: now,
-                            },
-                        ));
                     } else if item.retries >= WATCH_MAX_STABILITY_RETRIES {
                         drop_paths.push(path.clone());
+                        timeout_warnings.push(path.clone());
                     } else {
-                        defer_updates.push((path.clone(), None));
+                        defer_updates.push((path.clone(), Some(current_snapshot), 0, true));
+                    }
+                } else if meta.is_dir() {
+                    match capture_watch_dir_snapshot(path) {
+                        Some((current_snapshot, true))
+                            if item.last_snapshot.as_ref() == Some(&current_snapshot) =>
+                        {
+                            let next_stable = item.stable_checks.saturating_add(1);
+                            if next_stable >= WATCH_REQUIRED_STABLE_CHECKS {
+                                ready_items.push((
+                                    path.clone(),
+                                    FileFingerprint {
+                                        size: 0,
+                                        modified: meta.modified().ok(),
+                                        processed_at: now,
+                                    },
+                                ));
+                            } else {
+                                defer_updates.push((
+                                    path.clone(),
+                                    Some(current_snapshot),
+                                    next_stable,
+                                    false,
+                                ));
+                            }
+                        }
+                        Some((current_snapshot, _)) => {
+                            if item.retries >= WATCH_MAX_STABILITY_RETRIES {
+                                drop_paths.push(path.clone());
+                                timeout_warnings.push(path.clone());
+                            } else {
+                                defer_updates.push((
+                                    path.clone(),
+                                    Some(current_snapshot),
+                                    0,
+                                    true,
+                                ));
+                            }
+                        }
+                        None => {
+                            if item.retries >= WATCH_MAX_STABILITY_RETRIES {
+                                drop_paths.push(path.clone());
+                                timeout_warnings.push(path.clone());
+                            } else {
+                                defer_updates.push((path.clone(), None, 0, true));
+                            }
+                        }
                     }
                 } else {
                     drop_paths.push(path.clone());
@@ -1552,16 +1633,29 @@ impl WorkerState {
             for p in drop_paths {
                 active.pending.remove(&p);
             }
-            for (p, new_size) in defer_updates {
+            for (p, new_snapshot, next_stable, inc_retry) in defer_updates {
                 if let Some(item) = active.pending.get_mut(&p) {
                     item.last_event = now;
-                    item.last_size = new_size;
-                    item.retries = item.retries.saturating_add(1);
+                    item.last_snapshot = new_snapshot;
+                    item.stable_checks = next_stable;
+                    if inc_retry {
+                        item.retries = item.retries.saturating_add(1);
+                    }
                 }
             }
             for (p, _) in &ready_items {
                 active.pending.remove(p);
             }
+        }
+
+        for timed_out in timeout_warnings {
+            self.emitter.log(
+                LogLevel::Warning,
+                format!(
+                    "감시 폴더 항목 '{}'이(가) 계속 변경되거나 잠겨 있어 자동 암호화를 보류했습니다.",
+                    display_name(&timed_out)
+                ),
+            );
         }
 
         if ready_items.is_empty() {
@@ -1622,6 +1716,10 @@ impl WorkerState {
                         enc_res.file_count
                     );
                     self.emitter.log(LogLevel::Success, msg.clone());
+                    let delete_warning = enc_res.original_delete_warning.clone();
+                    if let Some(warning) = &delete_warning {
+                        self.emitter.log(LogLevel::Warning, warning.clone());
+                    }
                     self.emitter.emit(WorkerEvent::EncryptCompleted(enc_res));
 
                     if let Some(ks) = self.keystore.as_ref() {
@@ -1631,7 +1729,11 @@ impl WorkerState {
                     }
                     self.maybe_auto_backup_keystore();
 
-                    send_os_notification("ffen — Auto-Encryption Complete", &msg);
+                    if let Some(warning) = delete_warning {
+                        send_os_notification("ffen — Original Kept (Changed)", &warning);
+                    } else {
+                        send_os_notification("ffen — Auto-Encryption Complete", &msg);
+                    }
                 }
                 Err(e) => {
                     self.emitter.error(format!(
@@ -1696,6 +1798,96 @@ fn has_ignored_extension(path: &Path) -> bool {
     IGNORED_EXTENSIONS
         .iter()
         .any(|ignored| ext.eq_ignore_ascii_case(ignored))
+}
+
+fn has_in_progress_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    IN_PROGRESS_EXTENSIONS
+        .iter()
+        .any(|ignored| ext.eq_ignore_ascii_case(ignored))
+}
+
+fn is_file_unlocked_for_read(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path).is_ok()
+    }
+}
+
+fn capture_watch_file_snapshot(meta: &fs::Metadata) -> WatchStabilitySnapshot {
+    WatchStabilitySnapshot::File {
+        size: meta.len(),
+        modified: meta.modified().ok(),
+    }
+}
+
+/// Captures a deterministic recursive snapshot of a watched directory without following symlinks.
+/// Returns `Some((snapshot, all_files_ready))`, where `all_files_ready` is `false` if any file
+/// inside is still locked by another process or has an in-progress temporary extension.
+fn capture_watch_dir_snapshot(dir: &Path) -> Option<(WatchStabilitySnapshot, bool)> {
+    let mut hasher = Sha256::new();
+    let mut entry_count: usize = 0;
+    let mut total_bytes: u64 = 0;
+    let mut all_ready = true;
+
+    for entry in walkdir::WalkDir::new(dir).sort_by_file_name() {
+        let entry = entry.ok()?;
+        let entry_path = entry.path();
+        let rel = entry_path.strip_prefix(dir).ok()?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+
+        entry_count += 1;
+        let rel_bytes = rel.to_string_lossy();
+        hasher.update((rel_bytes.len() as u64).to_le_bytes());
+        hasher.update(rel_bytes.as_bytes());
+
+        let ft = entry.file_type();
+        if ft.is_file() {
+            let meta = entry.metadata().ok()?;
+            let size = meta.len();
+            total_bytes = total_bytes.saturating_add(size);
+            let mtime_nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            hasher.update([1u8]);
+            hasher.update(size.to_le_bytes());
+            hasher.update(mtime_nanos.to_le_bytes());
+
+            if has_in_progress_extension(entry_path) || !is_file_unlocked_for_read(entry_path) {
+                all_ready = false;
+            }
+        } else if ft.is_dir() {
+            hasher.update([2u8]);
+        } else {
+            hasher.update([3u8]);
+        }
+    }
+
+    let digest: [u8; 32] = hasher.finalize().into();
+    Some((
+        WatchStabilitySnapshot::Dir {
+            entry_count,
+            total_bytes,
+            digest,
+        },
+        all_ready,
+    ))
 }
 
 fn is_recently_processed(
@@ -2641,6 +2833,69 @@ mod tests {
             !enc_res.vault_path.exists(),
             ".ffen vault file should be removed by DeleteVaultWithFile"
         );
+
+        worker.shutdown();
+    }
+
+    #[test]
+    fn watch_folder_waits_for_folder_stability_before_encrypting() {
+        let tmp = TempDirGuard::new("watch_folder_stability");
+        let db_path = tmp.path().join("keystore.ffen.db");
+        let watch_dir = tmp.path().join("inbox");
+        let output_dir = tmp.path().join("vaults");
+        fs::create_dir_all(&watch_dir).expect("create watch_dir");
+        fs::create_dir_all(&output_dir).expect("create output_dir");
+
+        let worker = WorkerHandle::spawn(None);
+
+        worker
+            .send(WorkerCommand::InitializeKeystore {
+                path: db_path,
+                master_password: "watch-folder-pass-123".to_string(),
+            })
+            .expect("send InitializeKeystore");
+        wait_for_event(&worker, Duration::from_secs(10), |e| {
+            matches!(e, WorkerEvent::KeystoreInitialized { .. })
+        });
+
+        worker
+            .send(WorkerCommand::StartWatchFolderWithOptions {
+                watch_dir: watch_dir.clone(),
+                output_dir: output_dir.clone(),
+                delete_mode: Some(OriginalDeleteMode::Permanent),
+                recursive: false,
+                encrypt_existing: false,
+            })
+            .expect("send StartWatchFolderWithOptions");
+        wait_for_event(&worker, Duration::from_secs(5), |e| {
+            matches!(e, WorkerEvent::WatchStatus { active: true, .. })
+        });
+
+        // Simulate a folder being populated gradually over ~900ms.
+        let incoming = watch_dir.join("gradual_folder");
+        fs::create_dir_all(&incoming).expect("create incoming folder");
+        fs::write(incoming.join("part1.txt"), b"first file").expect("write part1");
+        thread::sleep(Duration::from_millis(350));
+        fs::write(incoming.join("part2.txt"), b"second file").expect("write part2");
+        thread::sleep(Duration::from_millis(350));
+        fs::write(incoming.join("part3.txt"), b"third file").expect("write part3");
+
+        let enc_ev = wait_for_event(&worker, Duration::from_secs(15), |e| {
+            matches!(e, WorkerEvent::EncryptCompleted(_))
+        });
+
+        match enc_ev {
+            WorkerEvent::EncryptCompleted(res) => {
+                assert_eq!(res.layer_count, 3);
+                assert_eq!(
+                    res.file_count, 3,
+                    "watcher must wait for folder stability so all 3 files are encrypted"
+                );
+                assert!(res.original_deleted);
+                assert!(res.original_delete_warning.is_none());
+            }
+            other => panic!("Unexpected event: {other:?}"),
+        }
 
         worker.shutdown();
     }

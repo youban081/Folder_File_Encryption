@@ -502,6 +502,13 @@ impl FfenApp {
                             " (original securely deleted)",
                             " (元ファイルを安全に削除済み)",
                         )
+                    } else if res.original_delete_warning.is_some() {
+                        tr(
+                            self.language,
+                            " (원본 변경 감지로 삭제 건너뜀)",
+                            " (original kept: source changed during encryption)",
+                            " (暗号化中に変更を検出したため元ファイルを保持)",
+                        )
                     } else {
                         ""
                     };

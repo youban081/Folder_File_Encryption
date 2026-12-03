@@ -12,13 +12,13 @@
 //!   3. Layer 3 (`OuterWrapper`, `XChaCha20-Poly1305`): Packs `outer_manifest.json` + `<folder_uuid>.ffen` into
 //!      `outer.tar` and encrypts it with `DEK_outer` into `<output_dir>/<safe_folder_name>_<short_uuid>.ffen`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use rand::RngCore;
 use rayon::prelude::*;
@@ -217,6 +217,150 @@ pub struct EncryptResult {
     pub file_count: usize,
     pub total_plaintext_bytes: u64,
     pub original_deleted: bool,
+    /// Present when original deletion was requested but skipped because the source changed
+    /// between encryption start and deletion.
+    pub original_delete_warning: Option<String>,
+}
+
+/// Snapshot of a single regular file captured before encryption to detect concurrent modifications
+/// prior to deleting the original.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileSnapshot {
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+/// Snapshot of a directory entry captured during initial scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DirEntrySnapshot {
+    File {
+        size: u64,
+        modified: Option<SystemTime>,
+    },
+    Dir,
+    Other,
+}
+
+type FolderSnapshot = BTreeMap<PathBuf, DirEntrySnapshot>;
+
+fn snapshot_single_file(path: &Path) -> Result<FileSnapshot> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(FfenError::InvalidPath(format!(
+            "Expected a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(FileSnapshot {
+        size: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+fn verify_single_file_unchanged(
+    path: &Path,
+    expected: &FileSnapshot,
+    encrypted_bytes: u64,
+) -> std::result::Result<(), String> {
+    let current = match snapshot_single_file(path) {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(format!(
+                "원본 파일 '{}' 상태를 재확인할 수 없어 삭제를 건너뛰었습니다: {e}",
+                path.display()
+            ));
+        }
+    };
+
+    if current.size != expected.size || current.size != encrypted_bytes {
+        return Err(format!(
+            "암호화 도중 원본 파일 '{}'의 크기가 변경되어({} -> {} bytes) 삭제를 건너뛰었습니다.",
+            path.display(),
+            expected.size,
+            current.size
+        ));
+    }
+
+    if current.modified != expected.modified {
+        return Err(format!(
+            "암호화 도중 원본 파일 '{}'의 수정 시각이 변경되어 삭제를 건너뛰었습니다.",
+            path.display()
+        ));
+    }
+
+    Ok(())
+}
+
+fn snapshot_folder(root: &Path) -> Result<FolderSnapshot> {
+    let mut snap = FolderSnapshot::new();
+    for entry in WalkDir::new(root) {
+        let entry = entry?;
+        let entry_path = entry.path();
+        let rel = entry_path.strip_prefix(root).map_err(|e| {
+            FfenError::InvalidPath(format!("Failed to compute relative path: {e}"))
+        })?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let ft = entry.file_type();
+        let item = if ft.is_file() {
+            let meta = entry.metadata()?;
+            DirEntrySnapshot::File {
+                size: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        } else if ft.is_dir() {
+            DirEntrySnapshot::Dir
+        } else {
+            DirEntrySnapshot::Other
+        };
+        snap.insert(rel.to_path_buf(), item);
+    }
+    Ok(snap)
+}
+
+fn verify_folder_unchanged(
+    root: &Path,
+    expected: &FolderSnapshot,
+) -> std::result::Result<(), String> {
+    let current = match snapshot_folder(root) {
+        Ok(s) => s,
+        Err(e) => {
+            return Err(format!(
+                "원본 폴더 '{}' 내용을 재확인할 수 없어 삭제를 건너뛰었습니다: {e}",
+                root.display()
+            ));
+        }
+    };
+
+    if current == *expected {
+        return Ok(());
+    }
+
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut modified = 0usize;
+
+    for (rel, cur_entry) in &current {
+        match expected.get(rel) {
+            None => added += 1,
+            Some(exp_entry) if exp_entry != cur_entry => modified += 1,
+            Some(_) => {}
+        }
+    }
+    for rel in expected.keys() {
+        if !current.contains_key(rel) {
+            removed += 1;
+        }
+    }
+
+    Err(format!(
+        "암호화 도중 원본 폴더 '{}'의 내용이 변경되어(추가 {}, 수정 {}, 삭제 {}) 데이터 손실 방지를 위해 원본 삭제를 건너뛰었습니다.",
+        root.display(),
+        added,
+        modified,
+        removed
+    ))
 }
 
 /// Summary returned after decrypting a `.ffen` file back to plaintext.
@@ -327,6 +471,8 @@ pub fn encrypt_single_file(
             src.display()
         )));
     }
+
+    let initial_snapshot = snapshot_single_file(src)?;
 
     let original_name = extract_utf8_file_name(src)?;
     validate_single_name(&original_name)?;
@@ -495,12 +641,18 @@ pub fn encrypt_single_file(
         let _ = fs::remove_file(&vault_path);
         return Err(e);
     }
-    let original_deleted = if let Some(mode) = options.effective_delete_mode() {
-        delete_original_path(src, mode)?;
-        true
-    } else {
-        false
-    };
+    let (original_deleted, original_delete_warning) =
+        if let Some(mode) = options.effective_delete_mode() {
+            match verify_single_file_unchanged(src, &initial_snapshot, file_stats.plaintext_bytes) {
+                Ok(()) => {
+                    delete_original_path(src, mode)?;
+                    (true, None)
+                }
+                Err(warning) => (false, Some(warning)),
+            }
+        } else {
+            (false, None)
+        };
 
     Ok(EncryptResult {
         vault_id: folder_id,
@@ -509,6 +661,7 @@ pub fn encrypt_single_file(
         file_count: 1,
         total_plaintext_bytes: file_stats.plaintext_bytes,
         original_deleted,
+        original_delete_warning,
     })
 }
 
@@ -545,6 +698,7 @@ pub fn encrypt_folder(
     let mut discovered_files: Vec<(PathBuf, String, String)> = Vec::new();
     let mut candidate_dirs: Vec<(PathBuf, String)> = Vec::new();
     let mut non_empty_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut initial_snapshot: FolderSnapshot = FolderSnapshot::new();
 
     for entry in WalkDir::new(src) {
         check_cancelled(&options.cancel)?;
@@ -564,13 +718,25 @@ pub fn encrypt_folder(
             }
         }
 
-        let rel_norm = normalize_relative_path(rel)?;
-
-        if entry.file_type().is_file() {
+        let ft = entry.file_type();
+        if ft.is_file() {
+            let meta = entry.metadata()?;
+            initial_snapshot.insert(
+                rel.to_path_buf(),
+                DirEntrySnapshot::File {
+                    size: meta.len(),
+                    modified: meta.modified().ok(),
+                },
+            );
+            let rel_norm = normalize_relative_path(rel)?;
             let file_name = extract_utf8_file_name(entry_path)?;
             discovered_files.push((entry_path.to_path_buf(), rel_norm, file_name));
-        } else if entry.file_type().is_dir() {
+        } else if ft.is_dir() {
+            initial_snapshot.insert(rel.to_path_buf(), DirEntrySnapshot::Dir);
+            let rel_norm = normalize_relative_path(rel)?;
             candidate_dirs.push((entry_path.to_path_buf(), rel_norm));
+        } else {
+            initial_snapshot.insert(rel.to_path_buf(), DirEntrySnapshot::Other);
         }
     }
 
@@ -948,12 +1114,18 @@ pub fn encrypt_folder(
         let _ = fs::remove_file(&vault_path);
         return Err(e);
     }
-    let original_deleted = if let Some(mode) = options.effective_delete_mode() {
-        delete_original_path(src, mode)?;
-        true
-    } else {
-        false
-    };
+    let (original_deleted, original_delete_warning) =
+        if let Some(mode) = options.effective_delete_mode() {
+            match verify_folder_unchanged(src, &initial_snapshot) {
+                Ok(()) => {
+                    delete_original_path(src, mode)?;
+                    (true, None)
+                }
+                Err(warning) => (false, Some(warning)),
+            }
+        } else {
+            (false, None)
+        };
 
     Ok(EncryptResult {
         vault_id: outer_id,
@@ -962,6 +1134,7 @@ pub fn encrypt_folder(
         file_count,
         total_plaintext_bytes,
         original_deleted,
+        original_delete_warning,
     })
 }
 
@@ -2643,11 +2816,7 @@ mod tests {
         let (mut ks, _) = Keystore::initialize_with_params(
             &db_path,
             "partial-pass-123",
-            crate::keystore::KdfParams {
-                m_cost: 4096,
-                t_cost: 1,
-                p_cost: 1,
-            },
+            KdfParams::fast_for_test(),
         )
         .expect("init keystore");
 
@@ -2698,5 +2867,102 @@ mod tests {
         fs::write(nested_dir.join("deep").join("leaf.txt"), b"leaf secret").expect("write leaf");
         secure_wipe_path(&nested_dir).expect("wipe dir");
         assert!(!nested_dir.exists());
+    }
+
+    #[test]
+    fn encrypt_folder_skips_delete_when_new_file_added_during_encryption() {
+        let tmp = TempDirGuard::new("folder_race").expect("temp dir");
+        let db_path = tmp.path().join("keystore.ffen.db");
+        let src_dir = tmp.path().join("live_folder");
+        let vaults_dir = tmp.path().join("vaults");
+        fs::create_dir_all(&src_dir).expect("create src_dir");
+        fs::write(src_dir.join("initial.txt"), b"initial content").expect("write initial");
+
+        let (mut ks, _) =
+            Keystore::initialize_with_params(&db_path, "race-pass-123", KdfParams::fast_for_test())
+                .expect("init keystore");
+
+        let added_path = src_dir.join("arrived_mid_encrypt.txt");
+        let added_path_cb = added_path.clone();
+        let injected = Arc::new(AtomicBool::new(false));
+        let injected_cb = Arc::clone(&injected);
+
+        let progress: ProgressCallback = Arc::new(move |p| {
+            if p.stage == "verify"
+                && p.current == 1
+                && !injected_cb.swap(true, Ordering::SeqCst)
+            {
+                fs::write(&added_path_cb, b"brand new file added mid-encryption")
+                    .expect("inject new file");
+            }
+        });
+
+        let options = EncryptOptions {
+            delete_original: false,
+            delete_mode: Some(OriginalDeleteMode::Permanent),
+            cancel: None,
+        };
+        let res = encrypt_folder(&src_dir, &vaults_dir, &mut ks, &options, Some(progress))
+            .expect("encrypt folder");
+
+        assert!(res.vault_path.is_file(), "vault must still be created");
+        assert!(
+            !res.original_deleted,
+            "original folder must NOT be deleted when a new file arrived during encryption"
+        );
+        assert!(
+            res.original_delete_warning.is_some(),
+            "warning must explain why deletion was skipped"
+        );
+        assert!(
+            added_path.is_file(),
+            "newly added file must remain safely on disk"
+        );
+    }
+
+    #[test]
+    fn encrypt_single_file_skips_delete_when_modified_during_encryption() {
+        let tmp = TempDirGuard::new("file_race").expect("temp dir");
+        let db_path = tmp.path().join("keystore.ffen.db");
+        let src_file = tmp.path().join("live_doc.txt");
+        let vaults_dir = tmp.path().join("vaults");
+        fs::write(&src_file, b"v1 content").expect("write v1");
+
+        let (mut ks, _) =
+            Keystore::initialize_with_params(&db_path, "race-pass-456", KdfParams::fast_for_test())
+                .expect("init keystore");
+
+        let src_cb = src_file.clone();
+        let injected = Arc::new(AtomicBool::new(false));
+        let injected_cb = Arc::clone(&injected);
+
+        let progress: ProgressCallback = Arc::new(move |p| {
+            if p.stage == "verify"
+                && p.current == 1
+                && !injected_cb.swap(true, Ordering::SeqCst)
+            {
+                fs::write(&src_cb, b"v2 updated content while encrypting")
+                    .expect("modify source file");
+            }
+        });
+
+        let options = EncryptOptions {
+            delete_original: false,
+            delete_mode: Some(OriginalDeleteMode::Permanent),
+            cancel: None,
+        };
+        let res = encrypt_single_file(&src_file, &vaults_dir, &mut ks, &options, Some(progress))
+            .expect("encrypt single file");
+
+        assert!(res.vault_path.is_file());
+        assert!(
+            !res.original_deleted,
+            "modified original file must NOT be deleted"
+        );
+        assert!(res.original_delete_warning.is_some());
+        assert_eq!(
+            fs::read(&src_file).expect("read preserved file"),
+            b"v2 updated content while encrypting"
+        );
     }
 }

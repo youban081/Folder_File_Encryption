@@ -1,14 +1,23 @@
 //! Authentication screens (initial setup, unlock, recovery) and Recovery Key modal.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, Frame, Layout, RichText, Stroke, TextEdit};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::ui::i18n::{tr, Language};
 
 /// Minimum recommended password length for initial setup and recovery reset.
 const MIN_PASSWORD_LEN: usize = 8;
+
+/// Duration before a copied recovery key is automatically cleared from the OS clipboard.
+const RECOVERY_CLIPBOARD_TTL: Duration = Duration::from_secs(30);
+
+/// Monotonic generation counter so repeated copies reset the 30-second clipboard clear timer.
+static CLIPBOARD_CLEAR_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Actions emitted by the authentication UI back to `FfenApp`.
 #[derive(Debug)]
@@ -44,6 +53,7 @@ pub struct AuthState {
     modal_recovery_key: Option<String>,
     modal_confirmed: bool,
     modal_clipboard_status: Option<(bool, String)>,
+    modal_clipboard_copied_at: Option<Instant>,
 }
 
 impl Drop for AuthState {
@@ -71,6 +81,7 @@ impl AuthState {
         }
         self.modal_confirmed = false;
         self.modal_clipboard_status = None;
+        self.modal_clipboard_copied_at = None;
     }
 
     /// Opens the one-time Recovery Key modal after keystore initialization or rotation.
@@ -79,6 +90,7 @@ impl AuthState {
         self.modal_recovery_key = Some(recovery_key);
         self.modal_confirmed = false;
         self.modal_clipboard_status = None;
+        self.modal_clipboard_copied_at = None;
     }
 
     /// Returns `true` if the one-time Recovery Key modal is currently displayed.
@@ -783,22 +795,13 @@ impl AuthState {
                     )
                     .clicked()
                 {
-                    match arboard::Clipboard::new()
-                        .and_then(|mut cb| cb.set_text(recovery_key.clone()))
-                    {
+                    match copy_recovery_key_with_auto_clear(&recovery_key) {
                         Ok(()) => {
-                            self.modal_clipboard_status = Some((
-                                true,
-                                tr(
-                                    lang,
-                                    "복구 키가 클립보드에 복사되었습니다.",
-                                    "Recovery Key copied to clipboard.",
-                                    "リカバリーキーをクリップボードにコピーしました。",
-                                )
-                                .into(),
-                            ));
+                            self.modal_clipboard_copied_at = Some(Instant::now());
+                            self.modal_clipboard_status = None;
                         }
                         Err(e) => {
+                            self.modal_clipboard_copied_at = None;
                             self.modal_clipboard_status = Some((
                                 false,
                                 format!(
@@ -815,7 +818,41 @@ impl AuthState {
                     }
                 }
 
-                if let Some((ok, msg)) = &self.modal_clipboard_status {
+                if let Some(copied_at) = self.modal_clipboard_copied_at {
+                    let elapsed = copied_at.elapsed();
+                    if elapsed < RECOVERY_CLIPBOARD_TTL {
+                        let rem = (RECOVERY_CLIPBOARD_TTL - elapsed).as_secs().max(1);
+                        ctx.request_repaint_after(Duration::from_secs(1));
+                        let msg = match lang {
+                            Language::Korean => {
+                                format!("복구 키가 클립보드에 복사되었습니다. ({rem}초 후 자동 삭제)")
+                            }
+                            Language::English => {
+                                format!("Recovery Key copied to clipboard. (auto-clears in {rem}s)")
+                            }
+                            Language::Japanese => {
+                                format!("リカバリーキーをクリップボードにコピーしました。({rem}秒後に自動消去)")
+                            }
+                        };
+                        ui.label(
+                            RichText::new(msg)
+                                .size(12.5)
+                                .color(Color32::from_rgb(52, 211, 153)),
+                        );
+                    } else {
+                        let msg = tr(
+                            lang,
+                            "보안을 위해 클립보드에서 복구 키가 자동 삭제되었습니다.",
+                            "Recovery Key was automatically cleared from the clipboard.",
+                            "セキュリティのためクリップボードからリカバリーキーを自動消去しました。",
+                        );
+                        ui.label(
+                            RichText::new(msg)
+                                .size(12.5)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    }
+                } else if let Some((ok, msg)) = &self.modal_clipboard_status {
                     let color = if *ok {
                         Color32::from_rgb(52, 211, 153)
                     } else {
@@ -861,4 +898,47 @@ impl AuthState {
             self.clear_modal_recovery_key();
         }
     }
+}
+
+/// Copies the recovery key to the OS clipboard (excluding it from Windows Clipboard History
+/// and Cloud Sync where supported) and schedules automatic clearing after [`RECOVERY_CLIPBOARD_TTL`]
+/// if the clipboard still holds the same recovery key.
+fn copy_recovery_key_with_auto_clear(recovery_key: &str) -> std::result::Result<(), arboard::Error> {
+    let mut clipboard = arboard::Clipboard::new()?;
+
+    #[cfg(windows)]
+    {
+        use arboard::SetExtWindows;
+        clipboard
+            .set()
+            .exclude_from_history()
+            .exclude_from_cloud()
+            .text(recovery_key.to_owned())?;
+    }
+    #[cfg(not(windows))]
+    {
+        clipboard.set_text(recovery_key.to_owned())?;
+    }
+
+    let gen = CLIPBOARD_CLEAR_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let expected = Zeroizing::new(recovery_key.to_owned());
+
+    let _ = thread::Builder::new()
+        .name("ffen-clip-clear".to_string())
+        .spawn(move || {
+            thread::sleep(RECOVERY_CLIPBOARD_TTL);
+            if CLIPBOARD_CLEAR_GEN.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                if let Ok(current) = cb.get_text() {
+                    if current == *expected {
+                        let _ = cb.clear();
+                    }
+                }
+            }
+            drop(expected);
+        });
+
+    Ok(())
 }
