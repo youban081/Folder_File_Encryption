@@ -126,6 +126,23 @@ struct KeystoreEnvelope {
     payload_ct_hex: String,
 }
 
+/// Borrowed serialization view of [`KeystoreEnvelope`] to avoid cloning header strings on save.
+#[derive(Serialize)]
+struct KeystoreEnvelopeRef<'a> {
+    magic: &'a str,
+    argon2_salt_hex: &'a str,
+    argon2_m_cost: u32,
+    argon2_t_cost: u32,
+    argon2_p_cost: u32,
+    master_wrapped_dek_nonce_hex: &'a str,
+    master_wrapped_dek_ct_hex: &'a str,
+    recovery_salt_hex: &'a str,
+    recovery_wrapped_dek_nonce_hex: &'a str,
+    recovery_wrapped_dek_ct_hex: &'a str,
+    payload_nonce_hex: &'a str,
+    payload_ct_hex: &'a str,
+}
+
 /// Envelope header fields kept in memory so `save()` can re-encrypt the payload
 /// without retaining the master password or KEK.
 #[derive(Debug, Clone)]
@@ -512,28 +529,11 @@ impl Keystore {
             })
             .collect();
 
-        vaults.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        vaults.sort_unstable_by_key(|a| std::cmp::Reverse(a.created_at));
         Ok(vaults)
     }
 
-    /// Changes the master password protecting this keystore.
-    ///
-    /// Verifies `current_password` against the stored master-wrapped DEK, then re-wraps `DB_KEY`
-    /// under `new_password` using a fresh random salt and nonce while preserving the recovery slot
-    /// and all stored records.
-    pub fn change_master_password(
-        &mut self,
-        current_password: &str,
-        new_password: &str,
-    ) -> Result<()> {
-        self.ensure_unlocked()?;
-
-        if new_password.is_empty() {
-            return Err(FfenError::Keystore(
-                "New master password must not be empty".to_string(),
-            ));
-        }
-
+    fn verify_master_password(&self, current_password: &str) -> Result<()> {
         let current_salt =
             decode_fixed_hex::<SALT_LEN>(&self.header.argon2_salt_hex, "argon2_salt")?;
         let current_kek = derive_kek(
@@ -555,6 +555,28 @@ impl Keystore {
         if *unwrapped_db_key != *self.db_key {
             return Err(FfenError::AuthenticationFailed);
         }
+        Ok(())
+    }
+
+    /// Changes the master password protecting this keystore.
+    ///
+    /// Verifies `current_password` against the stored master-wrapped DEK, then re-wraps `DB_KEY`
+    /// under `new_password` using a fresh random salt and nonce while preserving the recovery slot
+    /// and all stored records.
+    pub fn change_master_password(
+        &mut self,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<()> {
+        self.ensure_unlocked()?;
+
+        if new_password.is_empty() {
+            return Err(FfenError::Keystore(
+                "New master password must not be empty".to_string(),
+            ));
+        }
+
+        self.verify_master_password(current_password)?;
 
         let new_salt = random_bytes::<SALT_LEN>();
         let new_kek = derive_kek(new_password.as_bytes(), &new_salt, self.header.kdf_params)?;
@@ -579,29 +601,7 @@ impl Keystore {
     pub fn rotate_recovery_key(&mut self, current_password: &str) -> Result<String> {
         self.ensure_unlocked()?;
 
-        let current_salt = decode_fixed_hex::<SALT_LEN>(
-            &self.header.argon2_salt_hex,
-            "argon2_salt",
-        )?;
-        let current_kek = derive_kek(
-            current_password.as_bytes(),
-            &current_salt,
-            self.header.kdf_params,
-        )?;
-        let current_nonce = decode_fixed_hex::<NONCE_LEN>(
-            &self.header.master_wrapped_dek_nonce_hex,
-            "master_wrapped_dek_nonce",
-        )?;
-        let current_ct = decode_hex_vec(
-            &self.header.master_wrapped_dek_ct_hex,
-            "master_wrapped_dek_ct",
-        )?;
-
-        let unwrapped_db_key =
-            unwrap_key(&current_kek, &current_nonce, &current_ct, AAD_MASTER_DEK)?;
-        if *unwrapped_db_key != *self.db_key {
-            return Err(FfenError::AuthenticationFailed);
-        }
+        self.verify_master_password(current_password)?;
 
         let new_recovery_key_bytes = random_key_32();
         let new_recovery_key_str = format_recovery_key(&new_recovery_key_bytes);
@@ -714,8 +714,8 @@ impl Keystore {
     /// Validates that `src` is a well-formed `FFEN_KEYSTORE_V1` envelope and atomically
     /// copies its raw encrypted bytes to `dest`.
     pub fn import_backup(src: &Path, dest: &Path) -> Result<()> {
-        let _envelope = read_envelope(src)?;
         let raw_bytes = fs::read(src)?;
+        let _envelope = parse_envelope(&raw_bytes)?;
         atomic_write(dest, &raw_bytes)
     }
 
@@ -747,19 +747,26 @@ impl Keystore {
             )
             .map_err(|e| FfenError::Crypto(format!("Failed to encrypt keystore payload: {e}")))?;
 
-        let envelope = KeystoreEnvelope {
-            magic: KEYSTORE_MAGIC.to_string(),
-            argon2_salt_hex: self.header.argon2_salt_hex.clone(),
+        let mut payload_nonce_hex_buf = [0u8; NONCE_LEN * 2];
+        hex::encode_to_slice(payload_nonce, &mut payload_nonce_hex_buf)
+            .map_err(|e| FfenError::Crypto(e.to_string()))?;
+        let payload_nonce_hex = std::str::from_utf8(&payload_nonce_hex_buf)
+            .expect("hex output is ASCII");
+        let payload_ct_hex = hex::encode(payload_ct);
+
+        let envelope = KeystoreEnvelopeRef {
+            magic: KEYSTORE_MAGIC,
+            argon2_salt_hex: &self.header.argon2_salt_hex,
             argon2_m_cost: self.header.kdf_params.m_cost,
             argon2_t_cost: self.header.kdf_params.t_cost,
             argon2_p_cost: self.header.kdf_params.p_cost,
-            master_wrapped_dek_nonce_hex: self.header.master_wrapped_dek_nonce_hex.clone(),
-            master_wrapped_dek_ct_hex: self.header.master_wrapped_dek_ct_hex.clone(),
-            recovery_salt_hex: self.header.recovery_salt_hex.clone(),
-            recovery_wrapped_dek_nonce_hex: self.header.recovery_wrapped_dek_nonce_hex.clone(),
-            recovery_wrapped_dek_ct_hex: self.header.recovery_wrapped_dek_ct_hex.clone(),
-            payload_nonce_hex: hex::encode(payload_nonce),
-            payload_ct_hex: hex::encode(payload_ct),
+            master_wrapped_dek_nonce_hex: &self.header.master_wrapped_dek_nonce_hex,
+            master_wrapped_dek_ct_hex: &self.header.master_wrapped_dek_ct_hex,
+            recovery_salt_hex: &self.header.recovery_salt_hex,
+            recovery_wrapped_dek_nonce_hex: &self.header.recovery_wrapped_dek_nonce_hex,
+            recovery_wrapped_dek_ct_hex: &self.header.recovery_wrapped_dek_ct_hex,
+            payload_nonce_hex,
+            payload_ct_hex: &payload_ct_hex,
         };
 
         Ok(serde_json::to_vec_pretty(&envelope)?)
@@ -891,9 +898,8 @@ fn decrypt_payload(
     Ok(records)
 }
 
-fn read_envelope(path: &Path) -> Result<KeystoreEnvelope> {
-    let bytes = fs::read(path)?;
-    let envelope: KeystoreEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
+fn parse_envelope(bytes: &[u8]) -> Result<KeystoreEnvelope> {
+    let envelope: KeystoreEnvelope = serde_json::from_slice(bytes).map_err(|e| {
         FfenError::InvalidFormat(format!("Failed to parse keystore envelope: {e}"))
     })?;
 
@@ -907,49 +913,59 @@ fn read_envelope(path: &Path) -> Result<KeystoreEnvelope> {
     Ok(envelope)
 }
 
+fn read_envelope(path: &Path) -> Result<KeystoreEnvelope> {
+    let bytes = fs::read(path)?;
+    parse_envelope(&bytes)
+}
+
 fn format_recovery_key(bytes: &[u8; KEY_LEN]) -> String {
-    let upper = hex::encode_upper(bytes);
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     let mut formatted = String::with_capacity(71);
-    for (i, chunk) in upper.as_bytes().chunks(8).enumerate() {
-        if i > 0 {
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && i % 4 == 0 {
             formatted.push('-');
         }
-        // hex::encode_upper guarantees valid ASCII.
-        formatted.push_str(std::str::from_utf8(chunk).expect("hex output is ASCII"));
+        formatted.push(HEX_UPPER[(b >> 4) as usize] as char);
+        formatted.push(HEX_UPPER[(b & 0x0F) as usize] as char);
     }
     formatted
 }
 
 fn parse_recovery_key(input: &str) -> Result<Zeroizing<[u8; KEY_LEN]>> {
-    let cleaned: Zeroizing<String> = Zeroizing::new(
-        input
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace() && *c != '-')
-            .collect(),
-    );
+    let mut cleaned = Zeroizing::new([0u8; KEY_LEN * 2]);
+    let mut len = 0usize;
+    for ch in input.chars() {
+        if ch.is_ascii_whitespace() || ch == '-' {
+            continue;
+        }
+        if !ch.is_ascii() || len >= cleaned.len() {
+            return Err(FfenError::AuthenticationFailed);
+        }
+        cleaned[len] = ch as u8;
+        len += 1;
+    }
 
-    if cleaned.len() != KEY_LEN * 2 {
+    if len != KEY_LEN * 2 {
         return Err(FfenError::AuthenticationFailed);
     }
 
-    let decoded =
-        Zeroizing::new(hex::decode(cleaned.as_str()).map_err(|_| FfenError::AuthenticationFailed)?);
-
     let mut out = Zeroizing::new([0u8; KEY_LEN]);
-    out.copy_from_slice(&decoded);
+    hex::decode_to_slice(*cleaned, &mut *out).map_err(|_| FfenError::AuthenticationFailed)?;
     Ok(out)
 }
 
 fn decode_fixed_hex<const N: usize>(s: &str, field: &str) -> Result<[u8; N]> {
-    let bytes = decode_hex_vec(s, field)?;
-    if bytes.len() != N {
+    let mut out = [0u8; N];
+    if s.len() != N * 2 {
         return Err(FfenError::InvalidFormat(format!(
-            "Field '{field}' expected {N} bytes, got {}",
-            bytes.len()
+            "Field '{field}' expected {} hex chars ({N} bytes), got {}",
+            N * 2,
+            s.len()
         )));
     }
-    let mut out = [0u8; N];
-    out.copy_from_slice(&bytes);
+    hex::decode_to_slice(s, &mut out).map_err(|e| {
+        FfenError::InvalidFormat(format!("Invalid hex in field '{field}': {e}"))
+    })?;
     Ok(out)
 }
 

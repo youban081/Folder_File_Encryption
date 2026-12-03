@@ -36,6 +36,9 @@ pub const AEAD_TAG_LEN: usize = 16;
 /// Buffer capacity (1 MiB) used for buffered file I/O helpers.
 const IO_BUF_CAPACITY: usize = 1024 * 1024;
 
+/// Maximum serialized `.ffen` header size: 28-byte fixed prefix + up to 24-byte nonce.
+const MAX_HEADER_LEN: usize = 28 + 24;
+
 /// 256-bit symmetric key wrapper that automatically zeroizes memory on drop.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct Key256([u8; 32]);
@@ -181,8 +184,8 @@ impl EvaultHeader {
         })
     }
 
-    /// Serializes this header into its canonical wire byte representation.
-    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+    /// Serializes this header into a stack buffer, returning `(buffer, len)`.
+    fn to_stack_bytes(&self) -> Result<([u8; MAX_HEADER_LEN], usize)> {
         if self.version != EVAULT_VERSION {
             return Err(FfenError::InvalidFormat(format!(
                 "unsupported .ffen vault version: {}",
@@ -200,61 +203,68 @@ impl EvaultHeader {
             )));
         }
 
-        let mut buf = Vec::with_capacity(4 + 1 + 1 + 1 + 4 + 16 + 1 + expected_nonce_len);
-        buf.extend_from_slice(&EVAULT_MAGIC);
-        buf.push(self.version);
-        buf.push(self.cipher as u8);
-        buf.push(self.layer_kind as u8);
-        buf.extend_from_slice(&self.chunk_size.to_le_bytes());
-        buf.extend_from_slice(self.entry_id.as_bytes());
-        buf.push(expected_nonce_len as u8);
-        buf.extend_from_slice(&self.base_nonce);
-        Ok(buf)
+        let total_len = 28 + expected_nonce_len;
+        let mut buf = [0u8; MAX_HEADER_LEN];
+        buf[0..4].copy_from_slice(&EVAULT_MAGIC);
+        buf[4] = self.version;
+        buf[5] = self.cipher as u8;
+        buf[6] = self.layer_kind as u8;
+        buf[7..11].copy_from_slice(&self.chunk_size.to_le_bytes());
+        buf[11..27].copy_from_slice(self.entry_id.as_bytes());
+        buf[27] = expected_nonce_len as u8;
+        buf[28..total_len].copy_from_slice(&self.base_nonce);
+        Ok((buf, total_len))
+    }
+
+    /// Serializes this header into its canonical wire byte representation.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let (buf, len) = self.to_stack_bytes()?;
+        Ok(buf[..len].to_vec())
     }
 
     /// Writes this header in binary format to `writer`.
     pub fn write_to<W: Write>(&self, writer: &mut W) -> Result<()> {
-        let bytes = self.to_bytes()?;
-        writer.write_all(&bytes)?;
+        let (buf, len) = self.to_stack_bytes()?;
+        writer.write_all(&buf[..len])?;
         Ok(())
     }
 
     /// Reads and validates an `EvaultHeader` from `reader`.
     pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
-        let (header, _raw) = Self::read_from_with_bytes(reader)?;
+        let (header, _raw, _raw_len) = Self::read_from_with_bytes(reader)?;
         Ok(header)
     }
 
-    /// Reads an `EvaultHeader` and returns both the parsed header and its exact wire bytes.
-    fn read_from_with_bytes<R: Read>(reader: &mut R) -> Result<(Self, Vec<u8>)> {
+    /// Reads an `EvaultHeader` and returns the parsed header along with its exact wire bytes on the stack.
+    fn read_from_with_bytes<R: Read>(reader: &mut R) -> Result<(Self, [u8; MAX_HEADER_LEN], usize)> {
         // Fixed prefix: 4 (magic) + 1 (ver) + 1 (cipher) + 1 (layer) + 4 (chunk) + 16 (uuid) + 1 (nonce_len) = 28 bytes
-        let mut prefix = [0u8; 28];
-        read_exact_checked(reader, &mut prefix, ".ffen header")?;
+        let mut raw = [0u8; MAX_HEADER_LEN];
+        read_exact_checked(reader, &mut raw[..28], ".ffen header")?;
 
-        if prefix[0..4] != EVAULT_MAGIC {
+        if raw[0..4] != EVAULT_MAGIC {
             return Err(FfenError::InvalidFormat(
                 "invalid .ffen magic bytes".to_string(),
             ));
         }
 
-        let version = prefix[4];
+        let version = raw[4];
         if version != EVAULT_VERSION {
             return Err(FfenError::InvalidFormat(format!(
                 "unsupported .ffen vault version: {version}"
             )));
         }
 
-        let cipher = CipherSuite::from_u8(prefix[5])?;
-        let layer_kind = LayerKind::from_u8(prefix[6])?;
+        let cipher = CipherSuite::from_u8(raw[5])?;
+        let layer_kind = LayerKind::from_u8(raw[6])?;
 
-        let chunk_size = u32::from_le_bytes([prefix[7], prefix[8], prefix[9], prefix[10]]);
+        let chunk_size = u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]);
         validate_chunk_size(chunk_size)?;
 
         let mut uuid_bytes = [0u8; 16];
-        uuid_bytes.copy_from_slice(&prefix[11..27]);
+        uuid_bytes.copy_from_slice(&raw[11..27]);
         let entry_id = Uuid::from_bytes(uuid_bytes);
 
-        let nonce_len = prefix[27] as usize;
+        let nonce_len = raw[27] as usize;
         if nonce_len != cipher.nonce_len() {
             return Err(FfenError::InvalidFormat(format!(
                 "nonce length mismatch: header has {nonce_len}, expected {} for {}",
@@ -263,12 +273,9 @@ impl EvaultHeader {
             )));
         }
 
-        let mut base_nonce = vec![0u8; nonce_len];
-        read_exact_checked(reader, &mut base_nonce, ".ffen base nonce")?;
-
-        let mut raw = Vec::with_capacity(28 + nonce_len);
-        raw.extend_from_slice(&prefix);
-        raw.extend_from_slice(&base_nonce);
+        let total_len = 28 + nonce_len;
+        read_exact_checked(reader, &mut raw[28..total_len], ".ffen base nonce")?;
+        let base_nonce = raw[28..total_len].to_vec();
 
         let header = Self {
             version,
@@ -278,14 +285,14 @@ impl EvaultHeader {
             entry_id,
             base_nonce,
         };
-        Ok((header, raw))
+        Ok((header, raw, total_len))
     }
 }
 
 /// Reads and parses only the `EvaultHeader` from a file on disk.
 pub fn read_evault_header(path: &Path) -> Result<EvaultHeader> {
-    let mut file = File::open(path)?;
-    EvaultHeader::read_from(&mut file)
+    let mut reader = BufReader::with_capacity(64, File::open(path)?);
+    EvaultHeader::read_from(&mut reader)
 }
 
 /// Statistics returned after encrypting a stream or file.
@@ -321,11 +328,12 @@ pub fn encrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
     mut on_progress: F,
 ) -> Result<EncryptStats> {
     let header = EvaultHeader::new(cipher, layer_kind, chunk_size, entry_id)?;
-    let header_bytes = header.to_bytes()?;
+    let (header_raw, header_len) = header.to_stack_bytes()?;
+    let header_bytes = &header_raw[..header_len];
     let aead = AeadCipher::new(cipher, key);
 
     let mut out = HashingWriter::new(writer);
-    out.write_all(&header_bytes)?;
+    out.write_all(header_bytes)?;
 
     let mut plaintext_hasher = Sha256::new();
     let mut plaintext_bytes: u64 = 0;
@@ -335,10 +343,9 @@ pub fn encrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
     let mut nonce_buf = [0u8; 24];
     nonce_buf[..nonce_len].copy_from_slice(&header.base_nonce);
 
-    let header_len = header_bytes.len();
     let mut aad_buf = [0u8; 64];
     debug_assert!(header_len + 9 <= aad_buf.len());
-    aad_buf[..header_len].copy_from_slice(&header_bytes);
+    aad_buf[..header_len].copy_from_slice(header_bytes);
 
     let chunk_cap = chunk_size as usize;
     // Reusable frame buffer with 16-byte-aligned payload for SIMD/AES-NI/SHA-NI:
@@ -347,7 +354,8 @@ pub fn encrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
     const LEN_OFFSET: usize = PAYLOAD_OFFSET - 4;
     let frame_cap = PAYLOAD_OFFSET + chunk_cap + AEAD_TAG_LEN;
     let mut cur_buf = vec![0u8; frame_cap];
-    let mut next_buf = vec![0u8; frame_cap];
+    // Lazily allocated only if the stream spans multiple chunks.
+    let mut next_buf: Vec<u8> = Vec::new();
 
     let mut cur_len = read_chunk(reader, &mut cur_buf[PAYLOAD_OFFSET..PAYLOAD_OFFSET + chunk_cap])?;
     let mut chunk_index: u64 = 0;
@@ -356,6 +364,9 @@ pub fn encrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
         let (is_final, next_len) = if cur_len < chunk_cap {
             (true, 0)
         } else {
+            if next_buf.is_empty() {
+                next_buf.resize(frame_cap, 0);
+            }
             let n = read_chunk(
                 reader,
                 &mut next_buf[PAYLOAD_OFFSET..PAYLOAD_OFFSET + chunk_cap],
@@ -421,7 +432,7 @@ pub fn decrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
     key: &Key256,
     mut on_progress: F,
 ) -> Result<DecryptStats> {
-    let (header, header_bytes) = EvaultHeader::read_from_with_bytes(reader)?;
+    let (header, header_raw, header_len) = EvaultHeader::read_from_with_bytes(reader)?;
     let aead = AeadCipher::new(header.cipher, key);
     let max_ct_len = header.chunk_size as usize + AEAD_TAG_LEN;
 
@@ -443,10 +454,9 @@ pub fn decrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
     let mut nonce_buf = [0u8; 24];
     nonce_buf[..nonce_len].copy_from_slice(&header.base_nonce);
 
-    let header_len = header_bytes.len();
     let mut aad_buf = [0u8; 64];
     debug_assert!(header_len + 9 <= aad_buf.len());
-    aad_buf[..header_len].copy_from_slice(&header_bytes);
+    aad_buf[..header_len].copy_from_slice(&header_raw[..header_len]);
 
     let mut ct_buf = Vec::new();
 
@@ -515,6 +525,13 @@ pub fn verify_stream<R: Read>(reader: &mut R, key: &Key256) -> Result<DecryptSta
     decrypt_stream(reader, &mut sink, key, |_| {})
 }
 
+fn adaptive_io_buf_capacity(file: &File) -> usize {
+    file.metadata()
+        .map(|m| m.len().min(IO_BUF_CAPACITY as u64) as usize)
+        .unwrap_or(IO_BUF_CAPACITY)
+        .clamp(8 * 1024, IO_BUF_CAPACITY)
+}
+
 /// Encrypts `src` into `dst` using `DEFAULT_CHUNK_SIZE`.
 pub fn encrypt_file(
     src: &Path,
@@ -524,8 +541,10 @@ pub fn encrypt_file(
     layer_kind: LayerKind,
     entry_id: Uuid,
 ) -> Result<EncryptStats> {
-    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, File::open(src)?);
-    let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, File::create(dst)?);
+    let src_file = File::open(src)?;
+    let buf_cap = adaptive_io_buf_capacity(&src_file);
+    let mut reader = BufReader::with_capacity(buf_cap, src_file);
+    let mut writer = BufWriter::with_capacity(buf_cap, File::create(dst)?);
     let stats = encrypt_stream(
         &mut reader,
         &mut writer,
@@ -542,8 +561,10 @@ pub fn encrypt_file(
 
 /// Decrypts `.ffen` file `src` into `dst`.
 pub fn decrypt_file(src: &Path, dst: &Path, key: &Key256) -> Result<DecryptStats> {
-    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, File::open(src)?);
-    let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, File::create(dst)?);
+    let src_file = File::open(src)?;
+    let buf_cap = adaptive_io_buf_capacity(&src_file);
+    let mut reader = BufReader::with_capacity(buf_cap, src_file);
+    let mut writer = BufWriter::with_capacity(buf_cap, File::create(dst)?);
     let stats = decrypt_stream(&mut reader, &mut writer, key, |_| {})?;
     writer.flush()?;
     Ok(stats)
@@ -551,7 +572,9 @@ pub fn decrypt_file(src: &Path, dst: &Path, key: &Key256) -> Result<DecryptStats
 
 /// Verifies a `.ffen` file on disk without writing plaintext output.
 pub fn verify_file(path: &Path, key: &Key256) -> Result<DecryptStats> {
-    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, File::open(path)?);
+    let src_file = File::open(path)?;
+    let buf_cap = adaptive_io_buf_capacity(&src_file);
+    let mut reader = BufReader::with_capacity(buf_cap, src_file);
     verify_stream(&mut reader, key)
 }
 

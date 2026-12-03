@@ -6,6 +6,7 @@ use std::sync::Arc;
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Visuals};
 
 const KOREAN_FONT_NAME: &str = "korean_primary";
+const JAPANESE_FONT_NAME: &str = "japanese_fallback";
 
 const WINDOWS_FONT_CANDIDATES: &[&str] = &[
     r"C:\Windows\Fonts\malgun.ttf",
@@ -13,44 +14,79 @@ const WINDOWS_FONT_CANDIDATES: &[&str] = &[
     r"C:\Windows\Fonts\gulim.ttc",
 ];
 
-/// Loads a Windows Korean system font (`malgun.ttf`, with fallbacks to `malgunbd.ttf` and
-/// `gulim.ttc`) and registers it as the primary proportional font and monospace fallback.
-///
-/// Returns the loaded font path if successful, or `None` if no candidate font could be read.
-pub fn configure_korean_fonts(ctx: &egui::Context) -> Option<String> {
-    let mut loaded: Option<(String, Vec<u8>)> = None;
+const WINDOWS_JAPANESE_FONT_CANDIDATES: &[&str] = &[
+    r"C:\Windows\Fonts\YuGothR.ttc",
+    r"C:\Windows\Fonts\YuGothM.ttc",
+    r"C:\Windows\Fonts\meiryo.ttc",
+    r"C:\Windows\Fonts\msgothic.ttc",
+];
 
+/// Loads Windows CJK system fonts (`malgun.ttf` for Korean + `YuGothR.ttc`/`meiryo.ttc`
+/// fallback for Japanese) and registers them for Proportional and Monospace families.
+///
+/// Returns the loaded primary font path if successful, or `None` if no candidate font could be read.
+pub fn configure_korean_fonts(ctx: &egui::Context) -> Option<String> {
+    let mut loaded_ko: Option<(String, Vec<u8>)> = None;
     for candidate in WINDOWS_FONT_CANDIDATES {
         if let Ok(bytes) = fs::read(candidate) {
-            loaded = Some(((*candidate).to_string(), bytes));
+            loaded_ko = Some(((*candidate).to_string(), bytes));
             break;
         }
     }
 
-    let (font_path, font_bytes) = loaded?;
+    let mut loaded_ja: Option<(String, Vec<u8>)> = None;
+    for candidate in WINDOWS_JAPANESE_FONT_CANDIDATES {
+        if let Ok(bytes) = fs::read(candidate) {
+            loaded_ja = Some(((*candidate).to_string(), bytes));
+            break;
+        }
+    }
+
+    if loaded_ko.is_none() && loaded_ja.is_none() {
+        return None;
+    }
 
     let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert(
-        KOREAN_FONT_NAME.to_owned(),
-        Arc::new(FontData::from_owned(font_bytes)),
-    );
+    let mut primary_path = None;
 
-    // Primary font for Proportional so all Korean UI labels and filenames render cleanly.
-    fonts
-        .families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, KOREAN_FONT_NAME.to_owned());
+    if let Some((font_path, font_bytes)) = loaded_ko {
+        fonts.font_data.insert(
+            KOREAN_FONT_NAME.to_owned(),
+            Arc::new(FontData::from_owned(font_bytes)),
+        );
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, KOREAN_FONT_NAME.to_owned());
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push(KOREAN_FONT_NAME.to_owned());
+        primary_path = Some(font_path);
+    }
 
-    // Fallback for Monospace so recovery keys / paths with Korean characters render cleanly.
-    fonts
-        .families
-        .entry(FontFamily::Monospace)
-        .or_default()
-        .push(KOREAN_FONT_NAME.to_owned());
+    if let Some((font_path, font_bytes)) = loaded_ja {
+        fonts.font_data.insert(
+            JAPANESE_FONT_NAME.to_owned(),
+            Arc::new(FontData::from_owned(font_bytes)),
+        );
+        let prop = fonts.families.entry(FontFamily::Proportional).or_default();
+        let insert_idx = usize::from(primary_path.is_some());
+        prop.insert(insert_idx, JAPANESE_FONT_NAME.to_owned());
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push(JAPANESE_FONT_NAME.to_owned());
+        if primary_path.is_none() {
+            primary_path = Some(font_path);
+        }
+    }
 
     ctx.set_fonts(fonts);
-    Some(font_path)
+    primary_path
 }
 
 /// Applies a clean, modern dark theme tuned for `ffen`.

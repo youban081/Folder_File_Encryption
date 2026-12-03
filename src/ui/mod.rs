@@ -3,6 +3,7 @@
 pub mod app;
 pub mod auth;
 pub mod fonts;
+pub mod i18n;
 pub mod manual;
 pub mod tray;
 

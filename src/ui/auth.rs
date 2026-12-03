@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use egui::{Align, Color32, Frame, Layout, RichText, Stroke, TextEdit};
 use zeroize::Zeroize;
 
+use crate::ui::i18n::{tr, Language};
+
 /// Minimum recommended password length for initial setup and recovery reset.
 const MIN_PASSWORD_LEN: usize = 8;
 
@@ -38,7 +40,7 @@ pub struct AuthState {
     recovery_mode: bool,
     validation_error: Option<String>,
 
-    // One-time Recovery Key modal shown after KeystoreInitialized.
+    // One-time Recovery Key modal shown after KeystoreInitialized or RecoveryKeyRotated.
     modal_recovery_key: Option<String>,
     modal_confirmed: bool,
     modal_clipboard_status: Option<(bool, String)>,
@@ -71,7 +73,7 @@ impl AuthState {
         self.modal_clipboard_status = None;
     }
 
-    /// Opens the one-time Recovery Key modal after keystore initialization.
+    /// Opens the one-time Recovery Key modal after keystore initialization or rotation.
     pub fn open_recovery_key_modal(&mut self, recovery_key: String) {
         self.clear_modal_recovery_key();
         self.modal_recovery_key = Some(recovery_key);
@@ -102,6 +104,8 @@ impl AuthState {
     }
 
     /// Renders the locked / first-run authentication screen centered in the window.
+    ///
+    /// Returns `(optional_action, language_changed)`.
     pub fn show_auth_screen(
         &mut self,
         ctx: &egui::Context,
@@ -109,12 +113,36 @@ impl AuthState {
         keystore_path: &Path,
         busy: bool,
         busy_label: &str,
-    ) -> Option<AuthAction> {
+        language: &mut Language,
+    ) -> (Option<AuthAction>, bool) {
         let mut action = None;
+        let mut lang_changed = false;
+        let lang = *language;
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            // Top-right compact language switcher on the lock/setup screen.
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                egui::ComboBox::from_id_salt("auth_language_selector")
+                    .selected_text(format!("{} ({})", language.native_name(), language.code()))
+                    .width(130.0)
+                    .show_ui(ui, |ui| {
+                        for option in Language::ALL {
+                            if ui
+                                .selectable_value(
+                                    language,
+                                    option,
+                                    format!("{} ({})", option.native_name(), option.code()),
+                                )
+                                .changed()
+                            {
+                                lang_changed = true;
+                            }
+                        }
+                    });
+            });
+
             ui.vertical_centered(|ui| {
-                ui.add_space(48.0);
+                ui.add_space(28.0);
 
                 ui.label(
                     RichText::new("ffen")
@@ -123,9 +151,14 @@ impl AuthState {
                         .color(Color32::from_rgb(45, 212, 191)),
                 );
                 ui.label(
-                    RichText::new("다중 중첩 파일/폴더 암호화 & 자동 키 관리(KMS)")
-                        .size(13.5)
-                        .color(Color32::from_rgb(156, 163, 175)),
+                    RichText::new(tr(
+                        lang,
+                        "다중 중첩 파일/폴더 암호화 & 자동 키 관리(KMS)",
+                        "Multi-Layer Nested File/Folder Encryption & Auto KMS",
+                        "多層入れ子ファイル/フォルダ暗号化 & 自動鍵管理(KMS)",
+                    ))
+                    .size(13.5)
+                    .color(Color32::from_rgb(156, 163, 175)),
                 );
 
                 ui.add_space(24.0);
@@ -139,11 +172,11 @@ impl AuthState {
                         ui.set_width(440.0);
 
                         if !keystore_exists {
-                            action = self.render_setup_form(ui, busy);
+                            action = self.render_setup_form(ui, busy, lang);
                         } else if self.recovery_mode {
-                            action = self.render_recovery_form(ui, busy);
+                            action = self.render_recovery_form(ui, busy, lang);
                         } else {
-                            action = self.render_unlock_form(ui, busy);
+                            action = self.render_unlock_form(ui, busy, lang);
                         }
 
                         if let Some(err) = &self.validation_error {
@@ -168,7 +201,7 @@ impl AuthState {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 let text = if busy_label.is_empty() {
-                                    "처리 중..."
+                                    tr(lang, "처리 중...", "Processing...", "処理中...")
                                 } else {
                                     busy_label
                                 };
@@ -187,14 +220,22 @@ impl AuthState {
                                 .add_enabled(
                                     !busy,
                                     egui::Button::new(
-                                        RichText::new("백업 Keystore 가져오기")
-                                            .size(12.5)
-                                            .color(Color32::from_rgb(148, 163, 184)),
+                                        RichText::new(tr(
+                                            lang,
+                                            "백업 Keystore 가져오기",
+                                            "Import Backup Keystore",
+                                            "バックアップKeystoreをインポート",
+                                        ))
+                                        .size(12.5)
+                                        .color(Color32::from_rgb(148, 163, 184)),
                                     ),
                                 )
-                                .on_hover_text(
+                                .on_hover_text(tr(
+                                    lang,
                                     "기존에 백업해 둔 keystore.ffen.db 파일을 불러옵니다.",
-                                )
+                                    "Restore a previously backed-up keystore.ffen.db file.",
+                                    "以前バックアップした keystore.ffen.db ファイルを読み込みます。",
+                                ))
                                 .clicked()
                             {
                                 if let Some(src_path) = rfd::FileDialog::new()
@@ -212,56 +253,91 @@ impl AuthState {
 
                 ui.add_space(16.0);
                 ui.label(
-                    RichText::new(format!("키 저장소 경로: {}", keystore_path.display()))
-                        .size(11.5)
-                        .color(Color32::from_rgb(107, 114, 128)),
+                    RichText::new(format!(
+                        "{}: {}",
+                        tr(lang, "키 저장소 경로", "Keystore path", "キーストアのパス"),
+                        keystore_path.display()
+                    ))
+                    .size(11.5)
+                    .color(Color32::from_rgb(107, 114, 128)),
                 );
             });
         });
 
-        action
+        (action, lang_changed)
     }
 
-    fn render_setup_form(&mut self, ui: &mut egui::Ui, busy: bool) -> Option<AuthAction> {
+    fn render_setup_form(
+        &mut self,
+        ui: &mut egui::Ui,
+        busy: bool,
+        lang: Language,
+    ) -> Option<AuthAction> {
         let mut action = None;
 
         ui.label(
-            RichText::new("마스터 비밀번호 초기 설정")
-                .size(18.0)
-                .strong()
-                .color(Color32::WHITE),
+            RichText::new(tr(
+                lang,
+                "마스터 비밀번호 초기 설정",
+                "Initial Master Password Setup",
+                "マスターパスワードの初期設定",
+            ))
+            .size(18.0)
+            .strong()
+            .color(Color32::WHITE),
         );
         ui.add_space(4.0);
         ui.label(
-            RichText::new(
+            RichText::new(tr(
+                lang,
                 "최초 실행입니다. 모든 파일/폴더 암호화 키를 안전하게 보호할 마스터 비밀번호를 설정하세요. (최소 8자 이상)",
-            )
+                "First-time setup. Choose a master password to protect all encryption keys. (Minimum 8 characters)",
+                "初回起動です。すべての暗号化鍵を安全に保護するマスターパスワードを設定してください。（8文字以上）",
+            ))
             .size(12.5)
             .color(Color32::from_rgb(156, 163, 175)),
         );
         ui.add_space(14.0);
 
-        ui.label("마스터 비밀번호");
+        ui.label(tr(lang, "마스터 비밀번호", "Master Password", "マスターパスワード"));
         ui.add_enabled(
             !busy,
             TextEdit::singleline(&mut self.password_input)
                 .password(!self.show_password)
-                .hint_text("8자 이상의 강력한 비밀번호")
+                .hint_text(tr(
+                    lang,
+                    "8자 이상의 강력한 비밀번호",
+                    "Strong password (8+ characters)",
+                    "8文字以上の強力なパスワード",
+                ))
                 .desired_width(f32::INFINITY),
         );
 
         ui.add_space(8.0);
-        ui.label("마스터 비밀번호 확인");
+        ui.label(tr(
+            lang,
+            "마스터 비밀번호 확인",
+            "Confirm Master Password",
+            "マスターパスワード（確認）",
+        ));
         let confirm_resp = ui.add_enabled(
             !busy,
             TextEdit::singleline(&mut self.confirm_input)
                 .password(!self.show_password)
-                .hint_text("비밀번호를 다시 입력하세요")
+                .hint_text(tr(
+                    lang,
+                    "비밀번호를 다시 입력하세요",
+                    "Re-enter your password",
+                    "パスワードをもう一度入力してください",
+                ))
                 .desired_width(f32::INFINITY),
         );
 
         ui.add_space(6.0);
-        ui.checkbox(&mut self.show_password, "비밀번호 표시");
+        ui.checkbox(
+            &mut self.show_password,
+            tr(lang, "비밀번호 표시", "Show password", "パスワードを表示"),
+        );
 
         ui.add_space(12.0);
         let enter_pressed =
@@ -271,9 +347,14 @@ impl AuthState {
             .add_enabled(
                 !busy,
                 egui::Button::new(
-                    RichText::new("키 저장소 생성 및 시작")
-                        .strong()
-                        .color(Color32::from_rgb(10, 20, 24)),
+                    RichText::new(tr(
+                        lang,
+                        "키 저장소 생성 및 시작",
+                        "Create Keystore & Start",
+                        "キーストアを作成して開始",
+                    ))
+                    .strong()
+                    .color(Color32::from_rgb(10, 20, 24)),
                 )
                 .fill(Color32::from_rgb(45, 212, 191))
                 .min_size(egui::vec2(ui.available_width(), 36.0)),
@@ -282,11 +363,27 @@ impl AuthState {
 
         if (submit_clicked || enter_pressed) && !busy {
             if self.password_input.chars().count() < MIN_PASSWORD_LEN {
-                self.validation_error = Some(format!(
-                    "마스터 비밀번호는 최소 {MIN_PASSWORD_LEN}자 이상이어야 합니다."
-                ));
+                self.validation_error = Some(match lang {
+                    Language::Korean => {
+                        format!("마스터 비밀번호는 최소 {MIN_PASSWORD_LEN}자 이상이어야 합니다.")
+                    }
+                    Language::English => {
+                        format!("Master password must be at least {MIN_PASSWORD_LEN} characters.")
+                    }
+                    Language::Japanese => {
+                        format!("マスターパスワードは{MIN_PASSWORD_LEN}文字以上で入力してください。")
+                    }
+                });
             } else if self.password_input != self.confirm_input {
-                self.validation_error = Some("비밀번호와 비밀번호 확인이 일치하지 않습니다.".into());
+                self.validation_error = Some(
+                    tr(
+                        lang,
+                        "비밀번호와 비밀번호 확인이 일치하지 않습니다.",
+                        "Password and confirmation do not match.",
+                        "パスワードと確認用パスワードが一致しません。",
+                    )
+                    .into(),
+                );
             } else {
                 self.validation_error = None;
                 let pw = std::mem::take(&mut self.password_input);
@@ -300,34 +397,52 @@ impl AuthState {
         action
     }
 
-    fn render_unlock_form(&mut self, ui: &mut egui::Ui, busy: bool) -> Option<AuthAction> {
+    fn render_unlock_form(
+        &mut self,
+        ui: &mut egui::Ui,
+        busy: bool,
+        lang: Language,
+    ) -> Option<AuthAction> {
         let mut action = None;
 
         ui.label(
-            RichText::new("볼트 잠금 해제")
+            RichText::new(tr(lang, "볼트 잠금 해제", "Unlock Vault", "ボールトのロック解除"))
                 .size(18.0)
                 .strong()
                 .color(Color32::WHITE),
         );
         ui.add_space(4.0);
         ui.label(
-            RichText::new("암호화된 키 저장소를 잠금 해제하려면 마스터 비밀번호를 입력하세요.")
-                .size(12.5)
-                .color(Color32::from_rgb(156, 163, 175)),
+            RichText::new(tr(
+                lang,
+                "암호화된 키 저장소를 잠금 해제하려면 마스터 비밀번호를 입력하세요.",
+                "Enter your master password to unlock the encrypted keystore.",
+                "暗号化されたキーストアのロックを解除するにはマスターパスワードを入力してください。",
+            ))
+            .size(12.5)
+            .color(Color32::from_rgb(156, 163, 175)),
         );
         ui.add_space(14.0);
 
-        ui.label("마스터 비밀번호");
+        ui.label(tr(lang, "마스터 비밀번호", "Master Password", "マスターパスワード"));
         let pw_resp = ui.add_enabled(
             !busy,
             TextEdit::singleline(&mut self.password_input)
                 .password(!self.show_password)
-                .hint_text("마스터 비밀번호 입력 후 Enter")
+                .hint_text(tr(
+                    lang,
+                    "마스터 비밀번호 입력 후 Enter",
+                    "Enter master password and press Enter",
+                    "マスターパスワードを入力して Enter",
+                ))
                 .desired_width(f32::INFINITY),
         );
 
         ui.add_space(6.0);
-        ui.checkbox(&mut self.show_password, "비밀번호 표시");
+        ui.checkbox(
+            &mut self.show_password,
+            tr(lang, "비밀번호 표시", "Show password", "パスワードを表示"),
+        );
 
         ui.add_space(12.0);
         let enter_pressed =
@@ -337,7 +452,7 @@ impl AuthState {
             .add_enabled(
                 !busy,
                 egui::Button::new(
-                    RichText::new("잠금 해제")
+                    RichText::new(tr(lang, "잠금 해제", "Unlock", "ロック解除"))
                         .strong()
                         .color(Color32::from_rgb(10, 20, 24)),
                 )
@@ -348,7 +463,15 @@ impl AuthState {
 
         if (submit_clicked || enter_pressed) && !busy {
             if self.password_input.is_empty() {
-                self.validation_error = Some("마스터 비밀번호를 입력하세요.".into());
+                self.validation_error = Some(
+                    tr(
+                        lang,
+                        "마스터 비밀번호를 입력하세요.",
+                        "Please enter your master password.",
+                        "マスターパスワードを入力してください。",
+                    )
+                    .into(),
+                );
             } else {
                 self.validation_error = None;
                 let pw = std::mem::take(&mut self.password_input);
@@ -367,9 +490,14 @@ impl AuthState {
                 .add_enabled(
                     !busy,
                     egui::Button::new(
-                        RichText::new("복구 키로 비밀번호 재설정")
-                            .size(12.5)
-                            .color(Color32::from_rgb(45, 212, 191)),
+                        RichText::new(tr(
+                            lang,
+                            "복구 키로 비밀번호 재설정",
+                            "Reset Password with Recovery Key",
+                            "リカバリーキーでパスワードを再設定",
+                        ))
+                        .size(12.5)
+                        .color(Color32::from_rgb(45, 212, 191)),
                     )
                     .frame(false),
                 )
@@ -384,26 +512,44 @@ impl AuthState {
         action
     }
 
-    fn render_recovery_form(&mut self, ui: &mut egui::Ui, busy: bool) -> Option<AuthAction> {
+    fn render_recovery_form(
+        &mut self,
+        ui: &mut egui::Ui,
+        busy: bool,
+        lang: Language,
+    ) -> Option<AuthAction> {
         let mut action = None;
 
         ui.label(
-            RichText::new("복구 키로 비밀번호 재설정")
-                .size(18.0)
-                .strong()
-                .color(Color32::WHITE),
+            RichText::new(tr(
+                lang,
+                "복구 키로 비밀번호 재설정",
+                "Reset Password with Recovery Key",
+                "リカバリーキーでパスワードを再設定",
+            ))
+            .size(18.0)
+            .strong()
+            .color(Color32::WHITE),
         );
         ui.add_space(4.0);
         ui.label(
-            RichText::new(
+            RichText::new(tr(
+                lang,
                 "최초 설정 시 백업한 256비트 복구 키를 입력하고 새 마스터 비밀번호를 지정하세요.",
-            )
+                "Enter your backed-up 256-bit Recovery Key and choose a new master password.",
+                "バックアップした256ビットのリカバリーキーを入力し、新しいマスターパスワードを設定してください。",
+            ))
             .size(12.5)
             .color(Color32::from_rgb(156, 163, 175)),
         );
         ui.add_space(12.0);
 
-        ui.label("복구 키 (Recovery Key)");
+        ui.label(tr(
+            lang,
+            "복구 키 (Recovery Key)",
+            "Recovery Key",
+            "リカバリーキー (Recovery Key)",
+        ));
         ui.add_enabled(
             !busy,
             TextEdit::singleline(&mut self.recovery_key_input)
@@ -413,27 +559,50 @@ impl AuthState {
         );
 
         ui.add_space(8.0);
-        ui.label("새 마스터 비밀번호");
+        ui.label(tr(
+            lang,
+            "새 마스터 비밀번호",
+            "New Master Password",
+            "新しいマスターパスワード",
+        ));
         ui.add_enabled(
             !busy,
             TextEdit::singleline(&mut self.password_input)
                 .password(!self.show_password)
-                .hint_text("8자 이상의 새 비밀번호")
+                .hint_text(tr(
+                    lang,
+                    "8자 이상의 새 비밀번호",
+                    "New password (8+ characters)",
+                    "8文字以上の新しいパスワード",
+                ))
                 .desired_width(f32::INFINITY),
         );
 
         ui.add_space(8.0);
-        ui.label("새 마스터 비밀번호 확인");
+        ui.label(tr(
+            lang,
+            "새 마스터 비밀번호 확인",
+            "Confirm New Master Password",
+            "新しいマスターパスワード（確認）",
+        ));
         let confirm_resp = ui.add_enabled(
             !busy,
             TextEdit::singleline(&mut self.confirm_input)
                 .password(!self.show_password)
-                .hint_text("새 비밀번호를 다시 입력하세요")
+                .hint_text(tr(
+                    lang,
+                    "새 비밀번호를 다시 입력하세요",
+                    "Re-enter new password",
+                    "新しいパスワードを再入力してください",
+                ))
                 .desired_width(f32::INFINITY),
         );
 
         ui.add_space(6.0);
-        ui.checkbox(&mut self.show_password, "비밀번호 표시");
+        ui.checkbox(
+            &mut self.show_password,
+            tr(lang, "비밀번호 표시", "Show password", "パスワードを表示"),
+        );
 
         ui.add_space(12.0);
         let enter_pressed =
@@ -443,9 +612,14 @@ impl AuthState {
             .add_enabled(
                 !busy,
                 egui::Button::new(
-                    RichText::new("복구 및 비밀번호 재설정")
-                        .strong()
-                        .color(Color32::from_rgb(10, 20, 24)),
+                    RichText::new(tr(
+                        lang,
+                        "복구 및 비밀번호 재설정",
+                        "Recover & Reset Password",
+                        "復旧してパスワードを再設定",
+                    ))
+                    .strong()
+                    .color(Color32::from_rgb(10, 20, 24)),
                 )
                 .fill(Color32::from_rgb(245, 158, 11))
                 .min_size(egui::vec2(ui.available_width(), 36.0)),
@@ -454,13 +628,41 @@ impl AuthState {
 
         if (submit_clicked || enter_pressed) && !busy {
             if self.recovery_key_input.trim().is_empty() {
-                self.validation_error = Some("복구 키를 입력하세요.".into());
+                self.validation_error = Some(
+                    tr(
+                        lang,
+                        "복구 키를 입력하세요.",
+                        "Please enter your Recovery Key.",
+                        "リカバリーキーを入力してください。",
+                    )
+                    .into(),
+                );
             } else if self.password_input.chars().count() < MIN_PASSWORD_LEN {
-                self.validation_error = Some(format!(
-                    "새 마스터 비밀번호는 최소 {MIN_PASSWORD_LEN}자 이상이어야 합니다."
-                ));
+                self.validation_error = Some(match lang {
+                    Language::Korean => {
+                        format!("새 마스터 비밀번호는 최소 {MIN_PASSWORD_LEN}자 이상이어야 합니다.")
+                    }
+                    Language::English => {
+                        format!(
+                            "New master password must be at least {MIN_PASSWORD_LEN} characters."
+                        )
+                    }
+                    Language::Japanese => {
+                        format!(
+                            "新しいマスターパスワードは{MIN_PASSWORD_LEN}文字以上で入力してください。"
+                        )
+                    }
+                });
             } else if self.password_input != self.confirm_input {
-                self.validation_error = Some("새 비밀번호와 확인 입력이 일치하지 않습니다.".into());
+                self.validation_error = Some(
+                    tr(
+                        lang,
+                        "새 비밀번호와 확인 입력이 일치하지 않습니다.",
+                        "New password and confirmation do not match.",
+                        "新しいパスワードと確認入力が一致しません。",
+                    )
+                    .into(),
+                );
             } else {
                 self.validation_error = None;
                 let rk = std::mem::take(&mut self.recovery_key_input);
@@ -481,9 +683,14 @@ impl AuthState {
                 .add_enabled(
                     !busy,
                     egui::Button::new(
-                        RichText::new("비밀번호 잠금 해제로 돌아가기")
-                            .size(12.5)
-                            .color(Color32::from_rgb(148, 163, 184)),
+                        RichText::new(tr(
+                            lang,
+                            "비밀번호 잠금 해제로 돌아가기",
+                            "Back to Password Unlock",
+                            "パスワード解除画面に戻る",
+                        ))
+                        .size(12.5)
+                        .color(Color32::from_rgb(148, 163, 184)),
                     )
                     .frame(false),
                 )
@@ -499,116 +706,156 @@ impl AuthState {
     }
 
     /// Renders the mandatory one-time Recovery Key backup modal when open.
-    pub fn show_recovery_key_modal(&mut self, ctx: &egui::Context) {
+    pub fn show_recovery_key_modal(&mut self, ctx: &egui::Context, lang: Language) {
         let Some(recovery_key) = self.modal_recovery_key.clone() else {
             return;
         };
 
         let mut should_close = false;
 
-        egui::Window::new("복구 키(Recovery Key) 백업 필수")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .fixed_size(egui::vec2(560.0, 290.0))
-            .show(ctx, |ui| {
-                Frame::new()
-                    .fill(Color32::from_rgb(66, 44, 16))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
-                    .corner_radius(egui::CornerRadius::same(6))
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(
-                                "주의: 이 복구 키는 지금 단 한 번만 표시됩니다. 마스터 비밀번호를 분실했을 때 키 저장소를 복구할 수 있는 유일한 수단이므로 안전한 곳에 보관하세요.",
-                            )
-                            .size(12.5)
-                            .color(Color32::from_rgb(254, 243, 199)),
-                        );
-                    });
+        egui::Window::new(tr(
+            lang,
+            "복구 키(Recovery Key) 백업 필수",
+            "Recovery Key Backup Required",
+            "リカバリーキーのバックアップ必須",
+        ))
+        .id(egui::Id::new("recovery_key_backup_modal"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_size(egui::vec2(560.0, 290.0))
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(Color32::from_rgb(66, 44, 16))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "주의: 이 복구 키는 지금 단 한 번만 표시됩니다. 마스터 비밀번호를 분실했을 때 키 저장소를 복구할 수 있는 유일한 수단이므로 안전한 곳에 보관하세요.",
+                            "Warning: This Recovery Key is shown only ONCE. It is the sole way to recover your keystore if you forget your master password. Store it somewhere safe.",
+                            "注意: このリカバリーキーは一度だけ表示されます。マスターパスワードを忘れた場合にキーストアを復旧できる唯一の手段ですので、安全な場所に保管してください。",
+                        ))
+                        .size(12.5)
+                        .color(Color32::from_rgb(254, 243, 199)),
+                    );
+                });
 
-                ui.add_space(12.0);
+            ui.add_space(12.0);
 
-                Frame::new()
-                    .fill(Color32::from_rgb(12, 15, 21))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 212, 191)))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let mut display_key = recovery_key.clone();
-                        ui.add(
-                            TextEdit::multiline(&mut display_key)
-                                .font(egui::TextStyle::Monospace)
-                                .desired_rows(2)
-                                .desired_width(f32::INFINITY)
-                                .interactive(true),
-                        );
-                        display_key.zeroize();
-                    });
+            Frame::new()
+                .fill(Color32::from_rgb(12, 15, 21))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 212, 191)))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let mut display_key = recovery_key.clone();
+                    ui.add(
+                        TextEdit::multiline(&mut display_key)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .interactive(true),
+                    );
+                    display_key.zeroize();
+                });
 
-                ui.add_space(10.0);
+            ui.add_space(10.0);
 
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("클립보드에 복사")
-                                    .strong()
-                                    .color(Color32::from_rgb(10, 20, 24)),
-                            )
-                            .fill(Color32::from_rgb(45, 212, 191)),
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(tr(
+                                lang,
+                                "클립보드에 복사",
+                                "Copy to Clipboard",
+                                "クリップボードにコピー",
+                            ))
+                            .strong()
+                            .color(Color32::from_rgb(10, 20, 24)),
                         )
-                        .clicked()
+                        .fill(Color32::from_rgb(45, 212, 191)),
+                    )
+                    .clicked()
+                {
+                    match arboard::Clipboard::new()
+                        .and_then(|mut cb| cb.set_text(recovery_key.clone()))
                     {
-                        match arboard::Clipboard::new()
-                            .and_then(|mut cb| cb.set_text(recovery_key.clone()))
-                        {
-                            Ok(()) => {
-                                self.modal_clipboard_status =
-                                    Some((true, "복구 키가 클립보드에 복사되었습니다.".into()));
-                            }
-                            Err(e) => {
-                                self.modal_clipboard_status =
-                                    Some((false, format!("클립보드 복사 실패: {e}")));
-                            }
+                        Ok(()) => {
+                            self.modal_clipboard_status = Some((
+                                true,
+                                tr(
+                                    lang,
+                                    "복구 키가 클립보드에 복사되었습니다.",
+                                    "Recovery Key copied to clipboard.",
+                                    "リカバリーキーをクリップボードにコピーしました。",
+                                )
+                                .into(),
+                            ));
+                        }
+                        Err(e) => {
+                            self.modal_clipboard_status = Some((
+                                false,
+                                format!(
+                                    "{}: {e}",
+                                    tr(
+                                        lang,
+                                        "클립보드 복사 실패",
+                                        "Failed to copy to clipboard",
+                                        "クリップボードへのコピーに失敗",
+                                    )
+                                ),
+                            ));
                         }
                     }
+                }
 
-                    if let Some((ok, msg)) = &self.modal_clipboard_status {
-                        let color = if *ok {
-                            Color32::from_rgb(52, 211, 153)
-                        } else {
-                            Color32::from_rgb(248, 113, 113)
-                        };
-                        ui.label(RichText::new(msg).size(12.5).color(color));
-                    }
-                });
-
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                ui.checkbox(
-                    &mut self.modal_confirmed,
-                    "복구 키를 안전한 곳에 백업했음을 확인합니다.",
-                );
-
-                ui.add_space(10.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            self.modal_confirmed,
-                            egui::Button::new(RichText::new("확인 및 닫기").strong())
-                                .min_size(egui::vec2(120.0, 32.0)),
-                        )
-                        .clicked()
-                    {
-                        should_close = true;
-                    }
-                });
+                if let Some((ok, msg)) = &self.modal_clipboard_status {
+                    let color = if *ok {
+                        Color32::from_rgb(52, 211, 153)
+                    } else {
+                        Color32::from_rgb(248, 113, 113)
+                    };
+                    ui.label(RichText::new(msg).size(12.5).color(color));
+                }
             });
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            ui.checkbox(
+                &mut self.modal_confirmed,
+                tr(
+                    lang,
+                    "복구 키를 안전한 곳에 백업했음을 확인합니다.",
+                    "I confirm that I have safely backed up this Recovery Key.",
+                    "リカバリーキーを安全な場所にバックアップしたことを確認します。",
+                ),
+            );
+
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        self.modal_confirmed,
+                        egui::Button::new(
+                            RichText::new(tr(lang, "확인 및 닫기", "Confirm & Close", "確認して閉じる"))
+                                .strong(),
+                        )
+                        .min_size(egui::vec2(120.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    should_close = true;
+                }
+            });
+        });
 
         if should_close {
             self.clear_modal_recovery_key();

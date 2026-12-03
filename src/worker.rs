@@ -1342,7 +1342,7 @@ impl WorkerState {
                 for entry in walkdir::WalkDir::new(&watch_dir).min_depth(1).into_iter().flatten() {
                     let p = entry.path().to_path_buf();
                     if entry.file_type().is_file() && !should_ignore_watch_path(&p, &active) {
-                        let size = fs::metadata(&p).ok().map(|m| m.len());
+                        let size = entry.metadata().ok().map(|m| m.len());
                         active.pending.insert(
                             p,
                             PendingWatchItem {
@@ -1358,7 +1358,8 @@ impl WorkerState {
                 for entry in rd.flatten() {
                     let p = entry.path();
                     if !should_ignore_watch_path(&p, &active) {
-                        let size = fs::metadata(&p)
+                        let size = entry
+                            .metadata()
                             .ok()
                             .filter(|m| m.is_file())
                             .map(|m| m.len());
@@ -1441,21 +1442,24 @@ impl WorkerState {
                 .retain(|_, fp| now.duration_since(fp.processed_at) < WATCH_RECENT_COOLDOWN);
         }
         for raw_path in event.paths {
-            if should_ignore_watch_path(&raw_path, active) {
+            let already_pending = active.pending.contains_key(&raw_path);
+            if !already_pending && should_ignore_watch_path(&raw_path, active) {
                 continue;
             }
 
-            if !raw_path.exists() {
+            let Ok(meta) = fs::metadata(&raw_path) else {
+                continue;
+            };
+
+            if is_recently_processed(&raw_path, &meta, active, now) {
                 continue;
             }
 
-            let size = fs::metadata(&raw_path)
-                .ok()
-                .and_then(|m| if m.is_file() { Some(m.len()) } else { None });
-
-            if is_recently_processed(&raw_path, active, now) {
-                continue;
-            }
+            let size = if meta.is_file() {
+                Some(meta.len())
+            } else {
+                None
+            };
 
             active
                 .pending
@@ -1475,7 +1479,7 @@ impl WorkerState {
 
     fn process_ready_watch_items(&mut self) {
         let now = Instant::now();
-        let mut ready_paths: Vec<PathBuf> = Vec::new();
+        let mut ready_items: Vec<(PathBuf, FileFingerprint)> = Vec::new();
         let mut drop_paths: Vec<PathBuf> = Vec::new();
         let mut defer_updates: Vec<(PathBuf, Option<u64>)> = Vec::new();
 
@@ -1490,7 +1494,7 @@ impl WorkerState {
                     continue;
                 }
 
-                if should_ignore_watch_path(path, active) {
+                if has_ignored_extension(path) {
                     drop_paths.push(path.clone());
                     continue;
                 }
@@ -1517,10 +1521,24 @@ impl WorkerState {
                         }
                         continue;
                     }
-                    ready_paths.push(path.clone());
+                    ready_items.push((
+                        path.clone(),
+                        FileFingerprint {
+                            size: current_size,
+                            modified: meta.modified().ok(),
+                            processed_at: now,
+                        },
+                    ));
                 } else if meta.is_dir() {
                     if fs::read_dir(path).is_ok() {
-                        ready_paths.push(path.clone());
+                        ready_items.push((
+                            path.clone(),
+                            FileFingerprint {
+                                size: 0,
+                                modified: meta.modified().ok(),
+                                processed_at: now,
+                            },
+                        ));
                     } else if item.retries >= WATCH_MAX_STABILITY_RETRIES {
                         drop_paths.push(path.clone());
                     } else {
@@ -1541,18 +1559,18 @@ impl WorkerState {
                     item.retries = item.retries.saturating_add(1);
                 }
             }
-            for p in &ready_paths {
+            for (p, _) in &ready_items {
                 active.pending.remove(p);
             }
         }
 
-        if ready_paths.is_empty() {
+        if ready_items.is_empty() {
             return;
         }
 
-        ready_paths.sort();
+        ready_items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-        for path in ready_paths {
+        for (path, mut pre_fingerprint) in ready_items {
             let (output_dir, delete_mode) = match self.watcher.as_ref() {
                 Some(active) => (active.output_dir.clone(), active.delete_mode),
                 None => return,
@@ -1562,13 +1580,6 @@ impl WorkerState {
                 self.stop_watcher(false);
                 return;
             }
-
-            // Capture fingerprint before encryption so trailing OS events are ignored.
-            let pre_fingerprint = fs::metadata(&path).ok().map(|m| FileFingerprint {
-                size: if m.is_file() { m.len() } else { 0 },
-                modified: m.modified().ok(),
-                processed_at: Instant::now(),
-            });
 
             self.emitter.log(
                 LogLevel::Info,
@@ -1596,9 +1607,9 @@ impl WorkerState {
 
             self.emitter.busy(false, "");
 
-            if let (Some(active), Some(mut fp)) = (self.watcher.as_mut(), pre_fingerprint) {
-                fp.processed_at = Instant::now();
-                active.recently_processed.insert(path.clone(), fp);
+            if let Some(active) = self.watcher.as_mut() {
+                pre_fingerprint.processed_at = Instant::now();
+                active.recently_processed.insert(path.clone(), pre_fingerprint);
             }
 
             match result {
@@ -1611,8 +1622,7 @@ impl WorkerState {
                         enc_res.file_count
                     );
                     self.emitter.log(LogLevel::Success, msg.clone());
-                    self.emitter
-                        .emit(WorkerEvent::EncryptCompleted(enc_res.clone()));
+                    self.emitter.emit(WorkerEvent::EncryptCompleted(enc_res));
 
                     if let Some(ks) = self.keystore.as_ref() {
                         if let Ok(vaults) = ks.list_vaults() {
@@ -1683,11 +1693,17 @@ fn has_ignored_extension(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    let lower = ext.to_ascii_lowercase();
-    IGNORED_EXTENSIONS.iter().any(|ignored| *ignored == lower)
+    IGNORED_EXTENSIONS
+        .iter()
+        .any(|ignored| ext.eq_ignore_ascii_case(ignored))
 }
 
-fn is_recently_processed(path: &Path, active: &ActiveWatcher, now: Instant) -> bool {
+fn is_recently_processed(
+    path: &Path,
+    meta: &fs::Metadata,
+    active: &ActiveWatcher,
+    now: Instant,
+) -> bool {
     let Some(fp) = active.recently_processed.get(path) else {
         return false;
     };
@@ -1696,14 +1712,9 @@ fn is_recently_processed(path: &Path, active: &ActiveWatcher, now: Instant) -> b
         return false;
     }
 
-    match fs::metadata(path) {
-        Ok(meta) => {
-            let size = if meta.is_file() { meta.len() } else { 0 };
-            let modified = meta.modified().ok();
-            size == fp.size && modified == fp.modified
-        }
-        Err(_) => true,
-    }
+    let size = if meta.is_file() { meta.len() } else { 0 };
+    let modified = meta.modified().ok();
+    size == fp.size && modified == fp.modified
 }
 
 fn display_name(path: &Path) -> String {

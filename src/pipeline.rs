@@ -109,6 +109,7 @@ pub fn delete_original_path(path: &Path, mode: OriginalDeleteMode) -> Result<()>
 pub fn secure_wipe_path(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_dir() {
+        let mut wipe_buf = vec![0u8; 64 * 1024];
         for entry in WalkDir::new(path).contents_first(true) {
             let entry = entry.map_err(|e| FfenError::Other(format!("WalkDir error: {e}")))?;
             let p = entry.path();
@@ -117,7 +118,8 @@ pub fn secure_wipe_path(path: &Path) -> Result<()> {
             }
             let ft = entry.file_type();
             if ft.is_file() {
-                secure_wipe_regular_file(p)?;
+                let entry_meta = entry.metadata().ok();
+                secure_wipe_regular_file(p, entry_meta.as_ref(), &mut wipe_buf)?;
             } else if ft.is_symlink() {
                 let _ = fs::remove_file(p);
             } else if ft.is_dir() {
@@ -127,26 +129,38 @@ pub fn secure_wipe_path(path: &Path) -> Result<()> {
         fs::remove_dir_all(path)?;
         Ok(())
     } else if meta.is_file() {
-        secure_wipe_regular_file(path)
+        let mut wipe_buf = vec![0u8; 64 * 1024];
+        secure_wipe_regular_file(path, Some(&meta), &mut wipe_buf)
     } else {
         fs::remove_file(path)?;
         Ok(())
     }
 }
 
-fn secure_wipe_regular_file(path: &Path) -> Result<()> {
-    let len = fs::metadata(path)?.len();
+fn secure_wipe_regular_file(
+    path: &Path,
+    known_meta: Option<&fs::Metadata>,
+    buf: &mut [u8],
+) -> Result<()> {
+    let fetched_meta;
+    let meta = match known_meta {
+        Some(m) => m,
+        None => {
+            fetched_meta = fs::metadata(path)?;
+            &fetched_meta
+        }
+    };
+    let len = meta.len();
     if len > 0 {
         // Clear read-only attribute if present so overwriting succeeds.
-        if let Ok(mut perms) = fs::metadata(path).map(|m| m.permissions()) {
-            if perms.readonly() {
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(path, perms);
-            }
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
         }
 
         if let Ok(mut file) = OpenOptions::new().write(true).open(path) {
-            let mut buf = vec![0u8; 64 * 1024];
             let mut rng = rand::rngs::OsRng;
 
             // Pass 1: cryptographically random bytes
@@ -545,7 +559,7 @@ pub fn encrypt_folder(
         }
 
         if let Some(parent) = entry_path.parent() {
-            if parent != src {
+            if parent != src && !non_empty_dirs.contains(parent) {
                 non_empty_dirs.insert(parent.to_path_buf());
             }
         }
@@ -690,8 +704,8 @@ pub fn encrypt_folder(
         plaintext_sha256_hex: String,
     }
 
-    let encrypted_files: Vec<EncryptedFileOutput> = file_tasks
-        .par_iter()
+    let mut encrypted_files: Vec<EncryptedFileOutput> = file_tasks
+        .into_par_iter()
         .map(|task| -> Result<EncryptedFileOutput> {
             check_cancelled(&options.cancel)?;
 
@@ -716,16 +730,21 @@ pub fn encrypt_folder(
                 )?;
                 (stats, EncryptedPayload::Memory(enc_buf))
             } else {
-                drop(src_file);
                 let enc_path = inner_dir.join(&enc_filename);
-                let stats = crypto::encrypt_file(
-                    &task.abs_path,
-                    &enc_path,
+                let buf_cap = (src_len.min(1024 * 1024) as usize).clamp(8 * 1024, 1024 * 1024);
+                let mut reader = BufReader::with_capacity(buf_cap, src_file);
+                let mut writer = BufWriter::with_capacity(buf_cap, File::create(&enc_path)?);
+                let stats = crypto::encrypt_stream(
+                    &mut reader,
+                    &mut writer,
                     &task.fek_key,
                     CipherSuite::Aes256Gcm,
                     LayerKind::File,
                     task.file_id,
+                    crypto::DEFAULT_CHUNK_SIZE,
+                    |_| {},
                 )?;
+                writer.flush()?;
                 (stats, EncryptedPayload::Disk(enc_path))
             };
 
@@ -744,7 +763,7 @@ pub fn encrypt_folder(
 
             Ok(EncryptedFileOutput {
                 file_id: task.file_id,
-                rel_path: task.rel_path.clone(),
+                rel_path: task.rel_path,
                 enc_filename,
                 payload,
                 nonce_hex: hex::encode(&stats.header.base_nonce),
@@ -813,6 +832,13 @@ pub fn encrypt_folder(
         LayerKind::FolderContainer,
         folder_id,
     )?;
+    // Release in-memory Layer 1 buffers promptly before Layer 3 and verification.
+    drop(tar_items);
+    for item in &mut encrypted_files {
+        if let EncryptedPayload::Memory(buf) = &mut item.payload {
+            *buf = Vec::new();
+        }
+    }
 
     emit_progress(
         &progress,
@@ -888,11 +914,12 @@ pub fn encrypt_folder(
     }
 
     // Step 7: Update all Keystore records in a single batch and save once before deleting original.
-    for item in &encrypted_files {
+    let file_count = encrypted_files.len();
+    for item in encrypted_files {
         keystore.update_record_unsaved(
             item.file_id,
-            item.nonce_hex.clone(),
-            item.plaintext_sha256_hex.clone(),
+            item.nonce_hex,
+            item.plaintext_sha256_hex,
             None,
             Vec::new(),
         )?;
@@ -932,7 +959,7 @@ pub fn encrypt_folder(
         vault_id: outer_id,
         vault_path,
         layer_count: 3,
-        file_count: encrypted_files.len(),
+        file_count,
         total_plaintext_bytes,
         original_deleted,
     })
@@ -1067,7 +1094,7 @@ pub fn decrypt_vault_selected(
             "No files selected for partial decryption".to_string(),
         ));
     }
-    let filter: HashSet<String> = selected_rel_paths.iter().cloned().collect();
+    let filter: HashSet<&str> = selected_rel_paths.iter().map(String::as_str).collect();
     decrypt_vault_internal(vault_path, output_dir, keystore, Some(&filter), progress, cancel)
 }
 
@@ -1089,7 +1116,7 @@ fn decrypt_vault_internal(
     vault_path: &Path,
     output_dir: &Path,
     keystore: &Keystore,
-    selected_rel_paths: Option<&HashSet<String>>,
+    selected_rel_paths: Option<&HashSet<&str>>,
     progress: Option<ProgressCallback>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<DecryptResult> {
@@ -1214,7 +1241,7 @@ struct DecryptContext<'a> {
     keystore: &'a Keystore,
     top_vault_id: Uuid,
     layer_count: u8,
-    selected_rel_paths: Option<&'a HashSet<String>>,
+    selected_rel_paths: Option<&'a HashSet<&'a str>>,
     progress: &'a Option<ProgressCallback>,
     cancel: &'a Option<Arc<AtomicBool>>,
 }
@@ -1306,10 +1333,10 @@ fn decrypt_folder_container(
     created_staged_dirs.insert(staged_root.clone());
 
     let mut tasks = Vec::with_capacity(manifest.entries.len());
-    for entry in &manifest.entries {
+    for entry in manifest.entries {
         check_cancelled(ctx.cancel)?;
         if let Some(selected) = ctx.selected_rel_paths {
-            if !selected.contains(&entry.rel_path) {
+            if !selected.contains(entry.rel_path.as_str()) {
                 continue;
             }
         }
@@ -1349,10 +1376,10 @@ fn decrypt_folder_container(
             entry_id: entry.entry_id,
             source,
             rel_path_buf,
-            rel_path_str: entry.rel_path.clone(),
+            rel_path_str: entry.rel_path,
             staged_path,
             expected_size: entry.plaintext_size,
-            expected_sha256: entry.plaintext_sha256.clone(),
+            expected_sha256: entry.plaintext_sha256,
             fek_key,
         });
     }
@@ -1770,7 +1797,8 @@ fn pack_and_encrypt_tar<M: Serialize>(
 
     let (tar_res, enc_res) = std::thread::scope(|s| {
         let tar_handle = s.spawn(move || -> Result<()> {
-            let mut builder = tar::Builder::new(pipe_writer);
+            // Buffer small tar header/padding writes to reduce pipe mutex & condvar contention.
+            let mut builder = tar::Builder::new(BufWriter::with_capacity(64 * 1024, pipe_writer));
 
             let mut header = tar::Header::new_gnu();
             header.set_size(manifest_bytes.len() as u64);
@@ -1862,7 +1890,7 @@ fn decrypt_and_unpack_tar_flat(
 ) -> Result<HashMap<String, Vec<u8>>> {
     fs::create_dir_all(dst_dir)?;
     let mut src_reader = BufReader::with_capacity(256 * 1024, File::open(vault_path)?);
-    let (mut pipe_writer, mut pipe_reader) = memory_pipe(STREAM_PIPE_CAPACITY);
+    let (mut pipe_writer, pipe_reader) = memory_pipe(STREAM_PIPE_CAPACITY);
 
     let (dec_res, unpack_res) = std::thread::scope(|s| {
         let dec_handle = s.spawn(move || -> Result<()> {
@@ -1871,9 +1899,11 @@ fn decrypt_and_unpack_tar_flat(
             Ok(())
         });
 
-        let unpack_res = unpack_tar_flat_reader(&mut pipe_reader, dst_dir, allow_inmem);
+        // Buffer small 512-byte tar header reads to reduce pipe mutex & condvar contention.
+        let mut buf_pipe_reader = BufReader::with_capacity(64 * 1024, pipe_reader);
+        let unpack_res = unpack_tar_flat_reader(&mut buf_pipe_reader, dst_dir, allow_inmem);
         // Drop reader before joining so an unpack error unblocks decrypt_stream immediately.
-        drop(pipe_reader);
+        drop(buf_pipe_reader);
 
         let dec_res = dec_handle
             .join()
@@ -1898,7 +1928,7 @@ fn unpack_tar_flat_reader<R: Read>(
     allow_inmem: bool,
 ) -> Result<HashMap<String, Vec<u8>>> {
     let mut archive = tar::Archive::new(reader);
-    let mut copy_buf = vec![0u8; 64 * 1024];
+    let mut copy_buf = vec![0u8; 256 * 1024];
     let mut in_memory: HashMap<String, Vec<u8>> = HashMap::new();
     let mut inmem_used: u64 = 0;
 
@@ -1923,18 +1953,18 @@ fn unpack_tar_flat_reader<R: Read>(
             FfenError::Archive("Non-UTF-8 entry name inside vault tar archive".to_string())
         })?;
         validate_single_name(name)?;
-        let name_owned = name.to_string();
 
         if allow_inmem
             && entry_size <= SMALL_FILE_INMEM_LIMIT + 1024
             && inmem_used.saturating_add(entry_size) <= INMEM_BUDGET_BYTES
         {
+            let name_owned = name.to_string();
             let mut buf = Vec::with_capacity(entry_size as usize);
             entry.read_to_end(&mut buf)?;
             inmem_used = inmem_used.saturating_add(buf.len() as u64);
             in_memory.insert(name_owned, buf);
         } else {
-            let out_path = dst_dir.join(&name_owned);
+            let out_path = dst_dir.join(name);
             let mut out_file = File::create(&out_path)?;
             loop {
                 let n = entry.read(&mut copy_buf)?;
@@ -1959,14 +1989,17 @@ fn extract_utf8_file_name(path: &Path) -> Result<String> {
 }
 
 fn normalize_relative_path(rel: &Path) -> Result<String> {
-    let mut parts = Vec::new();
+    let mut out = String::with_capacity(rel.as_os_str().len());
     for comp in rel.components() {
         match comp {
             Component::Normal(os_str) => {
                 let s = os_str.to_str().ok_or_else(|| {
                     FfenError::InvalidPath(format!("Non-UTF-8 path component: {}", rel.display()))
                 })?;
-                parts.push(s);
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push_str(s);
             }
             _ => {
                 return Err(FfenError::InvalidPath(format!(
@@ -1976,10 +2009,10 @@ fn normalize_relative_path(rel: &Path) -> Result<String> {
             }
         }
     }
-    if parts.is_empty() {
+    if out.is_empty() {
         return Err(FfenError::InvalidPath("Empty relative path".to_string()));
     }
-    Ok(parts.join("/"))
+    Ok(out)
 }
 
 /// Validates a single filename or root directory name (no separators, no traversal, no drive prefixes).
@@ -2049,8 +2082,8 @@ fn sanitize_filename_stem(stem: &str) -> String {
 }
 
 fn short_uuid(id: Uuid) -> String {
-    let simple = id.simple().to_string();
-    simple[..8].to_string()
+    let mut buf = [0u8; 32];
+    id.simple().encode_lower(&mut buf)[..8].to_string()
 }
 
 fn create_output_dir(output_dir: &Path) -> Result<()> {

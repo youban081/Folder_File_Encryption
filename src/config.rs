@@ -11,6 +11,37 @@ use uuid::Uuid;
 
 use crate::error::{FfenError, Result};
 
+/// UI display language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Language {
+    #[default]
+    Korean,
+    English,
+    Japanese,
+}
+
+impl Language {
+    pub const ALL: [Self; 3] = [Self::Korean, Self::English, Self::Japanese];
+
+    /// Native display name of the language (always shown in its own script).
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Self::Korean => "한국어",
+            Self::English => "English",
+            Self::Japanese => "日本語",
+        }
+    }
+
+    /// Short ISO-639-1 language code.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Korean => "KO",
+            Self::English => "EN",
+            Self::Japanese => "JA",
+        }
+    }
+}
+
 /// Inactivity timeout before automatically locking the keystore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AutoLockTimeout {
@@ -30,13 +61,26 @@ impl AutoLockTimeout {
         Self::Disabled,
     ];
 
-    /// Localized display label for UI selectors.
+    /// Localized display label for UI selectors (Korean default).
     pub fn label(self) -> &'static str {
-        match self {
-            Self::FiveMinutes => "5분",
-            Self::FifteenMinutes => "15분",
-            Self::ThirtyMinutes => "30분",
-            Self::Disabled => "사용 안 함",
+        self.label_in(Language::Korean)
+    }
+
+    /// Localized display label in `lang`.
+    pub fn label_in(self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::Korean, Self::FiveMinutes) => "5분",
+            (Language::Korean, Self::FifteenMinutes) => "15분",
+            (Language::Korean, Self::ThirtyMinutes) => "30분",
+            (Language::Korean, Self::Disabled) => "사용 안 함",
+            (Language::English, Self::FiveMinutes) => "5 min",
+            (Language::English, Self::FifteenMinutes) => "15 min",
+            (Language::English, Self::ThirtyMinutes) => "30 min",
+            (Language::English, Self::Disabled) => "Disabled",
+            (Language::Japanese, Self::FiveMinutes) => "5分",
+            (Language::Japanese, Self::FifteenMinutes) => "15分",
+            (Language::Japanese, Self::ThirtyMinutes) => "30分",
+            (Language::Japanese, Self::Disabled) => "無効",
         }
     }
 
@@ -63,12 +107,23 @@ pub enum OriginalDeleteMode {
 }
 
 impl OriginalDeleteMode {
-    /// Localized display label for UI selectors and logs.
+    /// Localized display label for UI selectors and logs (Korean default).
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Trash => "휴지통으로 이동",
-            Self::Permanent => "완전히 삭제",
-            Self::SecureWipe => "보안 삭제 (덮어쓰기)",
+        self.label_in(Language::Korean)
+    }
+
+    /// Localized display label in `lang`.
+    pub fn label_in(self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::Korean, Self::Trash) => "휴지통으로 이동",
+            (Language::Korean, Self::Permanent) => "완전히 삭제",
+            (Language::Korean, Self::SecureWipe) => "보안 삭제 (덮어쓰기)",
+            (Language::English, Self::Trash) => "Move to Recycle Bin",
+            (Language::English, Self::Permanent) => "Delete Permanently",
+            (Language::English, Self::SecureWipe) => "Secure Wipe (Overwrite)",
+            (Language::Japanese, Self::Trash) => "ゴミ箱へ移動",
+            (Language::Japanese, Self::Permanent) => "完全に削除",
+            (Language::Japanese, Self::SecureWipe) => "完全消去 (上書き)",
         }
     }
 }
@@ -87,11 +142,23 @@ impl OriginalDeletePolicy {
     pub const ALL: [Self; 4] = [Self::Ask, Self::Trash, Self::Permanent, Self::SecureWipe];
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Ask => "매번 물어보기",
-            Self::Trash => "검증 후 휴지통으로 이동",
-            Self::Permanent => "검증 후 완전히 삭제",
-            Self::SecureWipe => "검증 후 보안 삭제 (덮어쓰기)",
+        self.label_in(Language::Korean)
+    }
+
+    pub fn label_in(self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::Korean, Self::Ask) => "매번 물어보기",
+            (Language::Korean, Self::Trash) => "검증 후 휴지통으로 이동",
+            (Language::Korean, Self::Permanent) => "검증 후 완전히 삭제",
+            (Language::Korean, Self::SecureWipe) => "검증 후 보안 삭제 (덮어쓰기)",
+            (Language::English, Self::Ask) => "Ask every time",
+            (Language::English, Self::Trash) => "Move to Recycle Bin after verify",
+            (Language::English, Self::Permanent) => "Delete permanently after verify",
+            (Language::English, Self::SecureWipe) => "Secure wipe after verify",
+            (Language::Japanese, Self::Ask) => "毎回確認する",
+            (Language::Japanese, Self::Trash) => "検証後にゴミ箱へ移動",
+            (Language::Japanese, Self::Permanent) => "検証後に完全に削除",
+            (Language::Japanese, Self::SecureWipe) => "検証後に完全消去 (上書き)",
         }
     }
 
@@ -119,11 +186,23 @@ impl WatchDeletePolicy {
     pub const ALL: [Self; 4] = [Self::Keep, Self::Trash, Self::Permanent, Self::SecureWipe];
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Keep => "원본 보존",
-            Self::Trash => "휴지통으로 이동",
-            Self::Permanent => "완전히 삭제",
-            Self::SecureWipe => "보안 삭제 (덮어쓰기)",
+        self.label_in(Language::Korean)
+    }
+
+    pub fn label_in(self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::Korean, Self::Keep) => "원본 보존",
+            (Language::Korean, Self::Trash) => "휴지통으로 이동",
+            (Language::Korean, Self::Permanent) => "완전히 삭제",
+            (Language::Korean, Self::SecureWipe) => "보안 삭제 (덮어쓰기)",
+            (Language::English, Self::Keep) => "Keep original",
+            (Language::English, Self::Trash) => "Move to Recycle Bin",
+            (Language::English, Self::Permanent) => "Delete permanently",
+            (Language::English, Self::SecureWipe) => "Secure wipe (overwrite)",
+            (Language::Japanese, Self::Keep) => "元のファイルを保持",
+            (Language::Japanese, Self::Trash) => "ゴミ箱へ移動",
+            (Language::Japanese, Self::Permanent) => "完全に削除",
+            (Language::Japanese, Self::SecureWipe) => "完全消去 (上書き)",
         }
     }
 
@@ -141,6 +220,7 @@ impl WatchDeletePolicy {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppConfig {
+    pub language: Language,
     pub output_dir: Option<PathBuf>,
     pub watch_dir: Option<PathBuf>,
     pub delete_original: bool,
@@ -270,6 +350,7 @@ mod tests {
         let config_path = tmp.path().join("nested").join("config.json");
 
         let cfg = AppConfig {
+            language: Language::Japanese,
             output_dir: Some(PathBuf::from("/tmp/output")),
             watch_dir: Some(PathBuf::from("/tmp/watch")),
             delete_original: true,

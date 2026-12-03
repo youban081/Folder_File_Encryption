@@ -15,6 +15,7 @@ use crate::config::{AppConfig, OriginalDeletePolicy, WatchDeletePolicy};
 use crate::keystore::{KeyEntryKind, Keystore, VaultSummary};
 use crate::pipeline::{EncryptOptions, PipelineProgress, VaultInspection};
 use crate::ui::auth::{AuthAction, AuthState};
+use crate::ui::i18n::{tr, Language};
 use crate::ui::manual;
 use crate::ui::tray::{SystemTray, TrayAction};
 use crate::worker::{LogLevel, OriginalDeleteMode, WorkerCommand, WorkerEvent, WorkerHandle};
@@ -28,6 +29,7 @@ enum AppTab {
     Workspace,
     Settings,
     Manual,
+    Language,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,19 +73,26 @@ struct CachedVaultEntry {
     vault: VaultSummary,
     name_lower: String,
     path_lower: Option<String>,
+    created_local: String,
     subtitle: String,
     file_exists: bool,
 }
 
 impl CachedVaultEntry {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn from_summary(vault: VaultSummary) -> Self {
+        Self::from_summary_in(vault, Language::Korean)
+    }
+
+    fn from_summary_in(vault: VaultSummary, lang: Language) -> Self {
         let name_lower = vault.original_name.to_lowercase();
         let path_lower = vault.vault_path.as_deref().map(str::to_lowercase);
         let created_local = vault
             .created_at
             .with_timezone(&Local)
-            .format("%Y-%m-%d %H:%M");
-        let subtitle = format!("하위 항목 {}개  •  생성: {}", vault.child_count, created_local);
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+        let subtitle = format_vault_subtitle(vault.child_count, &created_local, lang);
         let file_exists = vault
             .vault_path
             .as_deref()
@@ -93,9 +102,22 @@ impl CachedVaultEntry {
             vault,
             name_lower,
             path_lower,
+            created_local,
             subtitle,
             file_exists,
         }
+    }
+
+    fn update_language(&mut self, lang: Language) {
+        self.subtitle = format_vault_subtitle(self.vault.child_count, &self.created_local, lang);
+    }
+}
+
+fn format_vault_subtitle(child_count: usize, created_local: &str, lang: Language) -> String {
+    match lang {
+        Language::Korean => format!("하위 항목 {child_count}개  •  생성: {created_local}"),
+        Language::English => format!("{child_count} item(s)  •  Created: {created_local}"),
+        Language::Japanese => format!("項目数 {child_count}件  •  作成: {created_local}"),
     }
 }
 
@@ -106,6 +128,7 @@ pub struct FfenApp {
     quitting: bool,
 
     config_path: PathBuf,
+    language: Language,
     minimize_to_tray_on_close: bool,
 
     keystore_path: PathBuf,
@@ -180,11 +203,14 @@ impl FfenApp {
         let output_dir = config.output_dir.unwrap_or_else(default_output_dir);
         let auto_backup_dir = config.auto_backup_dir;
 
+        let language = config.language;
+
         let mut app = Self {
             worker,
             tray: None,
             quitting: false,
             config_path,
+            language,
             minimize_to_tray_on_close: config.minimize_to_tray_on_close,
             keystore_path,
             keystore_exists,
@@ -231,24 +257,44 @@ impl FfenApp {
         }
 
         if let Some(font_path) = loaded_font {
-            app.push_log(LogLevel::Info, format!("한글 폰트 로드 완료: {font_path}"));
+            let msg = match app.language {
+                Language::Korean => format!("다국어 폰트 로드 완료: {font_path}"),
+                Language::English => format!("Multilingual font loaded: {font_path}"),
+                Language::Japanese => format!("多言語フォントを読み込みました: {font_path}"),
+            };
+            app.push_log(LogLevel::Info, msg);
         } else {
             app.push_log(
                 LogLevel::Warning,
-                "Windows 한글 폰트(malgun.ttf 등)를 찾지 못해 기본 폰트를 사용합니다.",
+                tr(
+                    app.language,
+                    "Windows 한글/일본어 폰트(malgun.ttf 등)를 찾지 못해 기본 폰트를 사용합니다.",
+                    "Could not find Windows CJK fonts (malgun.ttf, etc.); using default font.",
+                    "Windowsの日本語/韓国語フォント(malgun.ttf等)が見つからないため、デフォルトフォントを使用します。",
+                ),
             );
         }
 
         match SystemTray::new_with_callback(on_tray_event) {
             Ok(tray) => {
                 app.tray = Some(tray);
-                app.push_log(LogLevel::Info, "시스템 트레이 아이콘이 활성화되었습니다.");
+                app.push_log(
+                    LogLevel::Info,
+                    tr(
+                        app.language,
+                        "시스템 트레이 아이콘이 활성화되었습니다.",
+                        "System tray icon enabled.",
+                        "システムトレイアイコンが有効になりました。",
+                    ),
+                );
             }
             Err(err) => {
-                app.push_log(
-                    LogLevel::Warning,
-                    format!("시스템 트레이 초기화 건너뜀: {err}"),
-                );
+                let msg = match app.language {
+                    Language::Korean => format!("시스템 트레이 초기화 건너뜀: {err}"),
+                    Language::English => format!("Skipped system tray initialization: {err}"),
+                    Language::Japanese => format!("システムトレイの初期化をスキップしました: {err}"),
+                };
+                app.push_log(LogLevel::Warning, msg);
             }
         }
 
@@ -257,6 +303,7 @@ impl FfenApp {
 
     fn save_config(&mut self) {
         let cfg = AppConfig {
+            language: self.language,
             output_dir: Some(self.output_dir.clone()),
             watch_dir: self.watch_dir.clone(),
             delete_original: self.delete_policy != OriginalDeletePolicy::Ask,
@@ -270,7 +317,12 @@ impl FfenApp {
             minimize_to_tray_on_close: self.minimize_to_tray_on_close,
         };
         if let Err(e) = cfg.save(&self.config_path) {
-            self.push_log(LogLevel::Warning, format!("설정 저장 실패: {e}"));
+            let msg = match self.language {
+                Language::Korean => format!("설정 저장 실패: {e}"),
+                Language::English => format!("Failed to save settings: {e}"),
+                Language::Japanese => format!("設定の保存に失敗しました: {e}"),
+            };
+            self.push_log(LogLevel::Warning, msg);
         }
     }
 
@@ -297,11 +349,19 @@ impl FfenApp {
     }
 
     fn set_vaults(&mut self, vaults: Vec<VaultSummary>) {
+        let lang = self.language;
         self.vault_cache = vaults
             .into_iter()
-            .map(CachedVaultEntry::from_summary)
+            .map(|v| CachedVaultEntry::from_summary_in(v, lang))
             .collect();
         self.rebuild_filtered_vaults();
+    }
+
+    fn refresh_vault_subtitles(&mut self) {
+        let lang = self.language;
+        for entry in &mut self.vault_cache {
+            entry.update_language(lang);
+        }
     }
 
     fn clear_vaults(&mut self) {
@@ -340,7 +400,12 @@ impl FfenApp {
 
     fn send_command(&mut self, cmd: WorkerCommand) {
         if let Err(e) = self.worker.send(cmd) {
-            self.push_log(LogLevel::Error, format!("워커 명령 전송 실패: {e}"));
+            let msg = match self.language {
+                Language::Korean => format!("워커 명령 전송 실패: {e}"),
+                Language::English => format!("Failed to send worker command: {e}"),
+                Language::Japanese => format!("ワーカーコマンドの送信に失敗しました: {e}"),
+            };
+            self.push_log(LogLevel::Error, msg);
         }
     }
 
@@ -423,20 +488,39 @@ impl FfenApp {
                 }
                 WorkerEvent::EncryptCompleted(res) => {
                     let del_note = if res.original_deleted {
-                        " (원본 안전 삭제 완료)"
+                        tr(
+                            self.language,
+                            " (원본 안전 삭제 완료)",
+                            " (original securely deleted)",
+                            " (元ファイルを安全に削除済み)",
+                        )
                     } else {
                         ""
                     };
-                    self.push_log(
-                        LogLevel::Success,
-                        format!(
+                    let msg = match self.language {
+                        Language::Korean => format!(
                             "암호화 완료: {} ({}중, {}개 파일){}",
                             res.vault_path.display(),
                             res.layer_count,
                             res.file_count,
                             del_note
                         ),
-                    );
+                        Language::English => format!(
+                            "Encryption complete: {} ({}-layer, {} file(s)){}",
+                            res.vault_path.display(),
+                            res.layer_count,
+                            res.file_count,
+                            del_note
+                        ),
+                        Language::Japanese => format!(
+                            "暗号化完了: {} ({}層、{}ファイル){}",
+                            res.vault_path.display(),
+                            res.layer_count,
+                            res.file_count,
+                            del_note
+                        ),
+                    };
+                    self.push_log(LogLevel::Success, msg);
                 }
                 WorkerEvent::PromptDeleteOriginals { paths } => {
                     if !paths.is_empty() {
@@ -459,14 +543,24 @@ impl FfenApp {
                     }
                 }
                 WorkerEvent::DecryptCompleted(res) => {
-                    self.push_log(
-                        LogLevel::Success,
-                        format!(
+                    let msg = match self.language {
+                        Language::Korean => format!(
                             "복호화 완료: {} ({}개 파일)",
                             res.output_path.display(),
                             res.file_count
                         ),
-                    );
+                        Language::English => format!(
+                            "Decryption complete: {} ({} file(s))",
+                            res.output_path.display(),
+                            res.file_count
+                        ),
+                        Language::Japanese => format!(
+                            "復号完了: {} ({}ファイル)",
+                            res.output_path.display(),
+                            res.file_count
+                        ),
+                    };
+                    self.push_log(LogLevel::Success, msg);
                 }
                 WorkerEvent::WatchStatus {
                     active,
@@ -482,7 +576,13 @@ impl FfenApp {
                     self.pw_change_pending = false;
                     self.pw_change_status = Some((
                         true,
-                        "마스터 비밀번호가 성공적으로 변경되었습니다.".to_string(),
+                        tr(
+                            self.language,
+                            "마스터 비밀번호가 성공적으로 변경되었습니다.",
+                            "Master password changed successfully.",
+                            "マスターパスワードが正常に変更されました。",
+                        )
+                        .to_string(),
                     ));
                 }
                 WorkerEvent::RecoveryKeyRotated { recovery_key } => {
@@ -490,7 +590,13 @@ impl FfenApp {
                     self.rk_rotate_pending = false;
                     self.rk_rotate_status = Some((
                         true,
-                        "새 복구 키가 발급되었습니다. 표시된 창에서 반드시 백업하세요.".to_string(),
+                        tr(
+                            self.language,
+                            "새 복구 키가 발급되었습니다. 표시된 창에서 반드시 백업하세요.",
+                            "A new recovery key has been issued. Be sure to back it up from the dialog.",
+                            "新しいリカバリーキーが発行されました。表示されたウィンドウから必ずバックアップしてください。",
+                        )
+                        .to_string(),
                     ));
                     self.auth.open_recovery_key_modal(recovery_key);
                     saw_activity = true;
@@ -500,7 +606,12 @@ impl FfenApp {
                     self.auth.clear_error();
                     self.push_log(
                         LogLevel::Success,
-                        "백업 Keystore를 가져왔습니다. 마스터 비밀번호로 잠금을 해제하세요.",
+                        tr(
+                            self.language,
+                            "백업 Keystore를 가져왔습니다. 마스터 비밀번호로 잠금을 해제하세요.",
+                            "Backup keystore imported. Unlock with your master password.",
+                            "バックアップKeystoreをインポートしました。マスターパスワードでロック解除してください。",
+                        ),
                     );
                 }
                 WorkerEvent::Log { level, message } => {
@@ -565,13 +676,19 @@ impl FfenApp {
         if self.unlocked {
             if let Some(limit) = self.auto_lock.duration() {
                 if self.last_activity.elapsed() >= limit {
-                    self.push_log(
-                        LogLevel::Warning,
-                        format!(
-                            "유휴 시간({}) 초과로 볼트를 자동 잠금합니다.",
-                            self.auto_lock.label()
-                        ),
-                    );
+                    let label = self.auto_lock.label_in(self.language);
+                    let msg = match self.language {
+                        Language::Korean => {
+                            format!("유휴 시간({label}) 초과로 볼트를 자동 잠금합니다.")
+                        }
+                        Language::English => {
+                            format!("Auto-locking vault after {label} of inactivity.")
+                        }
+                        Language::Japanese => {
+                            format!("無操作時間({label})経過のためボルトを自動ロックします。")
+                        }
+                    };
+                    self.push_log(LogLevel::Warning, msg);
                     self.send_command(WorkerCommand::LockKeystore);
                     self.last_activity = Instant::now();
                 }
@@ -595,7 +712,12 @@ impl FfenApp {
         if self.busy {
             self.push_log(
                 LogLevel::Warning,
-                "다른 작업이 진행 중입니다. 완료 후 다시 드롭하세요.",
+                tr(
+                    self.language,
+                    "다른 작업이 진행 중입니다. 완료 후 다시 드롭하세요.",
+                    "Another operation is in progress. Please drop again after it finishes.",
+                    "別の処理が進行中です。完了後に再度ドロップしてください。",
+                ),
             );
             return;
         }
@@ -606,7 +728,12 @@ impl FfenApp {
         {
             self.push_log(
                 LogLevel::Warning,
-                "열려 있는 대화 상자를 먼저 닫은 뒤 다시 드롭하세요.",
+                tr(
+                    self.language,
+                    "열려 있는 대화 상자를 먼저 닫은 뒤 다시 드롭하세요.",
+                    "Please close the open dialog before dropping files.",
+                    "開いているダイアログを閉じてから再度ドロップしてください。",
+                ),
             );
             return;
         }
@@ -643,6 +770,7 @@ impl FfenApp {
     }
 
     fn render_header(&mut self, ctx: &egui::Context) {
+        let lang = self.language;
         egui::TopBottomPanel::top("header_bar")
             .frame(
                 Frame::new()
@@ -659,16 +787,21 @@ impl FfenApp {
                             .color(Color32::from_rgb(45, 212, 191)),
                     );
                     ui.label(
-                        RichText::new("중첩 파일/폴더 암호화")
-                            .size(12.5)
-                            .color(Color32::from_rgb(148, 163, 184)),
+                        RichText::new(tr(
+                            lang,
+                            "중첩 파일/폴더 암호화",
+                            "Nested File/Folder Encryption",
+                            "入れ子ファイル/フォルダ暗号化",
+                        ))
+                        .size(12.5)
+                        .color(Color32::from_rgb(148, 163, 184)),
                     );
 
                     ui.add_space(10.0);
 
                     status_badge(
                         ui,
-                        "잠금 해제됨",
+                        tr(lang, "잠금 해제됨", "Unlocked", "ロック解除済み"),
                         Color32::from_rgb(16, 62, 52),
                         Color32::from_rgb(52, 211, 153),
                     );
@@ -676,14 +809,14 @@ impl FfenApp {
                     if self.watch_active {
                         status_badge(
                             ui,
-                            "감시 폴더 활성",
+                            tr(lang, "감시 폴더 활성", "Watch Active", "監視フォルダ稼働中"),
                             Color32::from_rgb(16, 56, 74),
                             Color32::from_rgb(56, 189, 248),
                         );
                     } else {
                         status_badge(
                             ui,
-                            "감시 꺼짐",
+                            tr(lang, "감시 꺼짐", "Watch Off", "監視オフ"),
                             Color32::from_rgb(34, 40, 52),
                             Color32::from_rgb(148, 163, 184),
                         );
@@ -693,7 +826,7 @@ impl FfenApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("지금 잠금")
+                                    RichText::new(tr(lang, "지금 잠금", "Lock Now", "今すぐロック"))
                                         .strong()
                                         .color(Color32::from_rgb(254, 226, 226)),
                                 )
@@ -707,16 +840,22 @@ impl FfenApp {
                         ui.add_space(8.0);
 
                         let mut auto_lock_changed = false;
+                        let auto_lock_prefix =
+                            tr(lang, "자동 잠금", "Auto-lock", "自動ロック");
                         egui::ComboBox::from_id_salt("auto_lock_selector")
-                            .selected_text(format!("자동 잠금: {}", self.auto_lock.label()))
-                            .width(130.0)
+                            .selected_text(format!(
+                                "{}: {}",
+                                auto_lock_prefix,
+                                self.auto_lock.label_in(lang)
+                            ))
+                            .width(140.0)
                             .show_ui(ui, |ui| {
                                 for option in AutoLockTimeout::ALL {
                                     if ui
                                         .selectable_value(
                                             &mut self.auto_lock,
                                             option,
-                                            option.label(),
+                                            option.label_in(lang),
                                         )
                                         .changed()
                                     {
@@ -734,6 +873,7 @@ impl FfenApp {
     }
 
     fn render_tab_bar(&mut self, ctx: &egui::Context) {
+        let lang = self.language;
         egui::TopBottomPanel::top("tab_bar")
             .frame(
                 Frame::new()
@@ -746,23 +886,47 @@ impl FfenApp {
                     ui.selectable_value(
                         &mut self.active_tab,
                         AppTab::Workspace,
-                        RichText::new("암호화 / 볼트").size(13.5).strong(),
+                        RichText::new(tr(
+                            lang,
+                            "암호화 / 볼트",
+                            "Encrypt / Vaults",
+                            "暗号化 / ボルト",
+                        ))
+                        .size(13.5)
+                        .strong(),
                     );
                     ui.selectable_value(
                         &mut self.active_tab,
                         AppTab::Settings,
-                        RichText::new("설정 / 보안").size(13.5).strong(),
+                        RichText::new(tr(
+                            lang,
+                            "설정 / 보안",
+                            "Settings / Security",
+                            "設定 / セキュリティ",
+                        ))
+                        .size(13.5)
+                        .strong(),
                     );
                     ui.selectable_value(
                         &mut self.active_tab,
                         AppTab::Manual,
-                        RichText::new("사용 설명서").size(13.5).strong(),
+                        RichText::new(tr(lang, "사용 설명서", "User Manual", "使い方ガイド"))
+                            .size(13.5)
+                            .strong(),
+                    );
+                    ui.selectable_value(
+                        &mut self.active_tab,
+                        AppTab::Language,
+                        RichText::new(tr(lang, "언어", "Language", "言語"))
+                            .size(13.5)
+                            .strong(),
                     );
                 });
             });
     }
 
     fn render_activity_log_panel(&mut self, ctx: &egui::Context) {
+        let lang = self.language;
         egui::TopBottomPanel::bottom("activity_log_panel")
             .resizable(true)
             .default_height(145.0)
@@ -777,13 +941,20 @@ impl FfenApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("활동 로그 ({})", self.logs.len()))
-                            .size(13.0)
-                            .strong()
-                            .color(Color32::from_rgb(203, 213, 225)),
+                        RichText::new(format!(
+                            "{} ({})",
+                            tr(lang, "활동 로그", "Activity Log", "アクティビティログ"),
+                            self.logs.len()
+                        ))
+                        .size(13.0)
+                        .strong()
+                        .color(Color32::from_rgb(203, 213, 225)),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("로그 지우기").clicked() {
+                        if ui
+                            .small_button(tr(lang, "로그 지우기", "Clear Log", "ログを消去"))
+                            .clicked()
+                        {
                             self.logs.clear();
                         }
                     });
@@ -792,9 +963,14 @@ impl FfenApp {
 
                 if self.logs.is_empty() {
                     ui.label(
-                        RichText::new("아직 기록된 활동이 없습니다.")
-                            .size(12.0)
-                            .color(Color32::from_rgb(100, 116, 139)),
+                        RichText::new(tr(
+                            lang,
+                            "아직 기록된 활동이 없습니다.",
+                            "No activity recorded yet.",
+                            "まだ記録されたアクティビティはありません。",
+                        ))
+                        .size(12.0)
+                        .color(Color32::from_rgb(100, 116, 139)),
                     );
                 } else {
                     let row_height = ui.text_style_height(&egui::TextStyle::Body).max(18.0);
@@ -808,10 +984,22 @@ impl FfenApp {
                                     continue;
                                 };
                                 let (tag, color) = match entry.level {
-                                    LogLevel::Info => ("[정보]", Color32::from_rgb(148, 163, 184)),
-                                    LogLevel::Success => ("[완료]", Color32::from_rgb(52, 211, 153)),
-                                    LogLevel::Warning => ("[경고]", Color32::from_rgb(251, 191, 36)),
-                                    LogLevel::Error => ("[오류]", Color32::from_rgb(248, 113, 113)),
+                                    LogLevel::Info => (
+                                        tr(lang, "[정보]", "[INFO]", "[情報]"),
+                                        Color32::from_rgb(148, 163, 184),
+                                    ),
+                                    LogLevel::Success => (
+                                        tr(lang, "[완료]", "[OK]", "[完了]"),
+                                        Color32::from_rgb(52, 211, 153),
+                                    ),
+                                    LogLevel::Warning => (
+                                        tr(lang, "[경고]", "[WARN]", "[警告]"),
+                                        Color32::from_rgb(251, 191, 36),
+                                    ),
+                                    LogLevel::Error => (
+                                        tr(lang, "[오류]", "[ERR]", "[エラー]"),
+                                        Color32::from_rgb(248, 113, 113),
+                                    ),
                                 };
                                 ui.horizontal(|ui| {
                                     ui.label(
@@ -885,7 +1073,20 @@ impl FfenApp {
                     .id_salt("manual_tab_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        manual::render_manual_tab(ui, &self.keystore_path, &self.output_dir);
+                        manual::render_manual_tab(
+                            ui,
+                            &self.keystore_path,
+                            &self.output_dir,
+                            self.language,
+                        );
+                    });
+            }
+            AppTab::Language => {
+                ScrollArea::vertical()
+                    .id_salt("language_tab_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.render_language_tab(ui);
                     });
             }
         });
@@ -897,6 +1098,7 @@ impl FfenApp {
         is_hovering: bool,
         hovered_files: &[PathBuf],
     ) {
+        let lang = self.language;
         let (fill, stroke_color) = if is_hovering {
             (
                 Color32::from_rgb(18, 54, 62),
@@ -918,27 +1120,41 @@ impl FfenApp {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
                     if is_hovering {
+                        let hover_title = match lang {
+                            Language::Korean => {
+                                format!("여기에 놓아 처리하세요 ({}개 항목 감지됨)", hovered_files.len())
+                            }
+                            Language::English => {
+                                format!("Drop here to process ({} item(s) detected)", hovered_files.len())
+                            }
+                            Language::Japanese => {
+                                format!("ここにドロップして処理 ({}件の項目を検出)", hovered_files.len())
+                            }
+                        };
                         ui.label(
-                            RichText::new(format!(
-                                "여기에 놓아 처리하세요 ({}개 항목 감지됨)",
-                                hovered_files.len()
-                            ))
-                            .size(16.0)
-                            .strong()
-                            .color(Color32::from_rgb(94, 234, 212)),
+                            RichText::new(hover_title)
+                                .size(16.0)
+                                .strong()
+                                .color(Color32::from_rgb(94, 234, 212)),
                         );
+                        let fallback_item = tr(lang, "항목", "item", "項目");
                         let preview: Vec<String> = hovered_files
                             .iter()
                             .take(3)
                             .map(|p| {
                                 p.file_name()
                                     .and_then(|n| n.to_str())
-                                    .unwrap_or("항목")
+                                    .unwrap_or(fallback_item)
                                     .to_string()
                             })
                             .collect();
                         let suffix = if hovered_files.len() > 3 {
-                            format!(" 외 {}개", hovered_files.len() - 3)
+                            let extra = hovered_files.len() - 3;
+                            match lang {
+                                Language::Korean => format!(" 외 {extra}개"),
+                                Language::English => format!(" and {extra} more"),
+                                Language::Japanese => format!(" ほか{extra}件"),
+                            }
                         } else {
                             String::new()
                         };
@@ -949,16 +1165,24 @@ impl FfenApp {
                         );
                     } else {
                         ui.label(
-                            RichText::new("파일 또는 폴더를 이곳으로 드래그 앤 드롭하세요")
-                                .size(15.5)
-                                .strong()
-                                .color(Color32::from_rgb(226, 232, 240)),
+                            RichText::new(tr(
+                                lang,
+                                "파일 또는 폴더를 이곳으로 드래그 앤 드롭하세요",
+                                "Drag and drop files or folders here",
+                                "ファイルまたはフォルダをここにドラッグ＆ドロップしてください",
+                            ))
+                            .size(15.5)
+                            .strong()
+                            .color(Color32::from_rgb(226, 232, 240)),
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new(
+                            RichText::new(tr(
+                                lang,
                                 "일반 파일 → 2중 암호화  |  폴더 → 3중 중첩 암호화(XChaCha20-Poly1305)  |  .ffen → 자동 복호화",
-                            )
+                                "File → 2-layer encryption  |  Folder → 3-layer nested (XChaCha20-Poly1305)  |  .ffen → Auto decrypt",
+                                "ファイル → 2層暗号化  |  フォルダ → 3層入れ子暗号化(XChaCha20-Poly1305)  |  .ffen → 自動復号",
+                            ))
                             .size(12.0)
                             .color(Color32::from_rgb(148, 163, 184)),
                         );
@@ -968,10 +1192,13 @@ impl FfenApp {
     }
 
     fn render_controls_card(&mut self, ui: &mut egui::Ui) {
+        let lang = self.language;
         section_card(ui, |ui| {
             // Output directory row
             ui.horizontal(|ui| {
-                ui.label(RichText::new("출력 폴더:").strong());
+                ui.label(
+                    RichText::new(tr(lang, "출력 폴더:", "Output Folder:", "出力フォルダ:")).strong(),
+                );
                 ui.label(
                     RichText::new(self.output_dir.display().to_string())
                         .monospace()
@@ -980,7 +1207,15 @@ impl FfenApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .add_enabled(!self.busy, egui::Button::new("출력 폴더 변경..."))
+                        .add_enabled(
+                            !self.busy,
+                            egui::Button::new(tr(
+                                lang,
+                                "출력 폴더 변경...",
+                                "Change Output Folder...",
+                                "出力フォルダを変更...",
+                            )),
+                        )
                         .clicked()
                     {
                         if let Some(dir) = rfd::FileDialog::new()
@@ -998,15 +1233,27 @@ impl FfenApp {
 
             // Post-encryption original delete policy selector
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("암호화 후 원본 처리:").strong());
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "암호화 후 원본 처리:",
+                        "After Encryption:",
+                        "暗号化後の元ファイル:",
+                    ))
+                    .strong(),
+                );
                 let mut policy_changed = false;
                 egui::ComboBox::from_id_salt("encrypt_delete_policy_selector")
-                    .selected_text(self.delete_policy.label())
-                    .width(220.0)
+                    .selected_text(self.delete_policy.label_in(lang))
+                    .width(240.0)
                     .show_ui(ui, |ui| {
                         for policy in OriginalDeletePolicy::ALL {
                             if ui
-                                .selectable_value(&mut self.delete_policy, policy, policy.label())
+                                .selectable_value(
+                                    &mut self.delete_policy,
+                                    policy,
+                                    policy.label_in(lang),
+                                )
                                 .changed()
                             {
                                 policy_changed = true;
@@ -1020,30 +1267,48 @@ impl FfenApp {
                 match self.delete_policy {
                     OriginalDeletePolicy::Ask => {
                         ui.label(
-                            RichText::new("암호화·검증 완료 후 삭제 여부를 확인합니다")
-                                .size(11.5)
-                                .color(Color32::from_rgb(148, 163, 184)),
+                            RichText::new(tr(
+                                lang,
+                                "암호화·검증 완료 후 삭제 여부를 확인합니다",
+                                "Asks whether to delete after encryption & verification",
+                                "暗号化・検証の完了後に削除するか確認します",
+                            ))
+                            .size(11.5)
+                            .color(Color32::from_rgb(148, 163, 184)),
                         );
                     }
                     OriginalDeletePolicy::Trash => {
                         ui.label(
-                            RichText::new("검증 통과 시 원본이 휴지통으로 자동 이동됩니다")
-                                .size(11.5)
-                                .color(Color32::from_rgb(94, 234, 212)),
+                            RichText::new(tr(
+                                lang,
+                                "검증 통과 시 원본이 휴지통으로 자동 이동됩니다",
+                                "Automatically moves originals to Recycle Bin after verification",
+                                "検証通過後、元ファイルを自動的にゴミ箱へ移動します",
+                            ))
+                            .size(11.5)
+                            .color(Color32::from_rgb(94, 234, 212)),
                         );
                     }
                     OriginalDeletePolicy::Permanent => {
                         ui.label(
-                            RichText::new("주의: 검증 통과 시 원본이 영구 삭제됩니다")
-                                .size(11.5)
-                                .color(Color32::from_rgb(251, 191, 36)),
+                            RichText::new(tr(
+                                lang,
+                                "주의: 검증 통과 시 원본이 영구 삭제됩니다",
+                                "Warning: Originals are permanently deleted after verification",
+                                "注意: 検証通過後、元ファイルは完全に削除されます",
+                            ))
+                            .size(11.5)
+                            .color(Color32::from_rgb(251, 191, 36)),
                         );
                     }
                     OriginalDeletePolicy::SecureWipe => {
                         ui.label(
-                            RichText::new(
+                            RichText::new(tr(
+                                lang,
                                 "주의: 덮어쓰기 후 영구 삭제됩니다 (SSD는 웨어 레벨링 특성상 완전 소거가 보장되지 않을 수 있음)",
-                            )
+                                "Warning: Overwrites then permanently deletes (SSD wear-leveling may not guarantee complete erasure)",
+                                "注意: 上書き後に完全削除されます（SSDはウェアレベリングの特性上、完全消去が保証されない場合があります）",
+                            ))
                             .size(11.5)
                             .color(Color32::from_rgb(248, 113, 113)),
                         );
@@ -1059,9 +1324,14 @@ impl FfenApp {
                     .add_enabled(
                         !self.busy,
                         egui::Button::new(
-                            RichText::new("파일 선택 암호화")
-                                .strong()
-                                .color(Color32::from_rgb(10, 20, 24)),
+                            RichText::new(tr(
+                                lang,
+                                "파일 선택 암호화",
+                                "Encrypt Files",
+                                "ファイルを選択して暗号化",
+                            ))
+                            .strong()
+                            .color(Color32::from_rgb(10, 20, 24)),
                         )
                         .fill(Color32::from_rgb(45, 212, 191)),
                     )
@@ -1085,7 +1355,15 @@ impl FfenApp {
                 if ui
                     .add_enabled(
                         !self.busy,
-                        egui::Button::new(RichText::new("폴더 선택 암호화").strong()),
+                        egui::Button::new(
+                            RichText::new(tr(
+                                lang,
+                                "폴더 선택 암호화",
+                                "Encrypt Folder",
+                                "フォルダを選択して暗号化",
+                            ))
+                            .strong(),
+                        ),
                     )
                     .clicked()
                 {
@@ -1105,7 +1383,15 @@ impl FfenApp {
                 if ui
                     .add_enabled(
                         !self.busy,
-                        egui::Button::new(RichText::new(".ffen 복호화").strong()),
+                        egui::Button::new(
+                            RichText::new(tr(
+                                lang,
+                                ".ffen 복호화",
+                                "Decrypt .ffen",
+                                ".ffen を復号",
+                            ))
+                            .strong(),
+                        ),
                     )
                     .clicked()
                 {
@@ -1130,7 +1416,7 @@ impl FfenApp {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     let label = if self.busy_label.is_empty() {
-                        "작업 처리 중..."
+                        tr(lang, "작업 처리 중...", "Processing...", "処理中...")
                     } else {
                         &self.busy_label
                     };
@@ -1151,7 +1437,10 @@ impl FfenApp {
                         let text = format!("[{}] {} ({}/{})", p.stage, p.message, p.current, p.total);
                         (frac, text)
                     }
-                    None => (0.0, "준비 중...".to_string()),
+                    None => (
+                        0.0,
+                        tr(lang, "준비 중...", "Preparing...", "準備中...").to_string(),
+                    ),
                 };
 
                 let mut cancel_clicked = false;
@@ -1167,7 +1456,7 @@ impl FfenApp {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("취소")
+                                RichText::new(tr(lang, "취소", "Cancel", "キャンセル"))
                                     .strong()
                                     .color(Color32::from_rgb(254, 226, 226)),
                             )
@@ -1180,33 +1469,47 @@ impl FfenApp {
                 });
                 if cancel_clicked {
                     self.worker.request_cancel();
-                    self.push_log(LogLevel::Warning, "작업 취소를 요청했습니다...");
+                    self.push_log(
+                        LogLevel::Warning,
+                        tr(
+                            lang,
+                            "작업 취소를 요청했습니다...",
+                            "Cancellation requested...",
+                            "処理のキャンセルを要求しました...",
+                        ),
+                    );
                 }
             }
         });
     }
 
     fn render_watch_folder_panel(&mut self, ui: &mut egui::Ui) {
+        let lang = self.language;
         section_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("감시 폴더 (Watch Folder)")
-                        .size(14.5)
-                        .strong()
-                        .color(Color32::WHITE),
+                    RichText::new(tr(
+                        lang,
+                        "감시 폴더 (Watch Folder)",
+                        "Watch Folder",
+                        "監視フォルダ (Watch Folder)",
+                    ))
+                    .size(14.5)
+                    .strong()
+                    .color(Color32::WHITE),
                 );
                 ui.add_space(6.0);
                 if self.watch_active {
                     status_badge(
                         ui,
-                        "실시간 감시 중",
+                        tr(lang, "실시간 감시 중", "Watching Live", "リアルタイム監視中"),
                         Color32::from_rgb(16, 56, 74),
                         Color32::from_rgb(56, 189, 248),
                     );
                 } else {
                     status_badge(
                         ui,
-                        "대기 중",
+                        tr(lang, "대기 중", "Idle", "待機中"),
                         Color32::from_rgb(34, 40, 52),
                         Color32::from_rgb(148, 163, 184),
                     );
@@ -1216,13 +1519,21 @@ impl FfenApp {
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
-                ui.label("감시 대상:");
+                ui.label(tr(lang, "감시 대상:", "Target:", "監視対象:"));
                 let display_dir = self
                     .active_watch_dir
                     .as_ref()
                     .or(self.watch_dir.as_ref())
                     .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "(선택된 폴더 없음)".to_string());
+                    .unwrap_or_else(|| {
+                        tr(
+                            lang,
+                            "(선택된 폴더 없음)",
+                            "(No folder selected)",
+                            "(フォルダ未選択)",
+                        )
+                        .to_string()
+                    });
                 ui.label(
                     RichText::new(display_dir)
                         .monospace()
@@ -1235,9 +1546,14 @@ impl FfenApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("감시 중지")
-                                        .strong()
-                                        .color(Color32::from_rgb(254, 226, 226)),
+                                    RichText::new(tr(
+                                        lang,
+                                        "감시 중지",
+                                        "Stop Watch",
+                                        "監視を停止",
+                                    ))
+                                    .strong()
+                                    .color(Color32::from_rgb(254, 226, 226)),
                                 )
                                 .fill(Color32::from_rgb(153, 27, 27)),
                             )
@@ -1251,9 +1567,14 @@ impl FfenApp {
                             .add_enabled(
                                 can_start,
                                 egui::Button::new(
-                                    RichText::new("감시 시작")
-                                        .strong()
-                                        .color(Color32::from_rgb(10, 20, 24)),
+                                    RichText::new(tr(
+                                        lang,
+                                        "감시 시작",
+                                        "Start Watch",
+                                        "監視を開始",
+                                    ))
+                                    .strong()
+                                    .color(Color32::from_rgb(10, 20, 24)),
                                 )
                                 .fill(Color32::from_rgb(56, 189, 248)),
                             )
@@ -1272,7 +1593,15 @@ impl FfenApp {
                     }
 
                     if ui
-                        .add_enabled(!self.watch_active, egui::Button::new("폴더 선택..."))
+                        .add_enabled(
+                            !self.watch_active,
+                            egui::Button::new(tr(
+                                lang,
+                                "폴더 선택...",
+                                "Select Folder...",
+                                "フォルダを選択...",
+                            )),
+                        )
                         .clicked()
                     {
                         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
@@ -1285,19 +1614,24 @@ impl FfenApp {
 
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label("자동 암호화 후 원본:");
+                ui.label(tr(
+                    lang,
+                    "자동 암호화 후 원본:",
+                    "After Auto-Encrypt:",
+                    "自動暗号化後の元ファイル:",
+                ));
                 let mut watch_policy_changed = false;
                 ui.add_enabled_ui(!self.watch_active, |ui| {
                     egui::ComboBox::from_id_salt("watch_delete_policy_selector")
-                        .selected_text(self.watch_delete_policy.label())
-                        .width(175.0)
+                        .selected_text(self.watch_delete_policy.label_in(lang))
+                        .width(185.0)
                         .show_ui(ui, |ui| {
                             for policy in WatchDeletePolicy::ALL {
                                 if ui
                                     .selectable_value(
                                         &mut self.watch_delete_policy,
                                         policy,
-                                        policy.label(),
+                                        policy.label_in(lang),
                                     )
                                     .changed()
                                 {
@@ -1314,7 +1648,15 @@ impl FfenApp {
                 if ui
                     .add_enabled(
                         !self.watch_active,
-                        egui::Checkbox::new(&mut self.watch_recursive, "하위 폴더 포함 감시"),
+                        egui::Checkbox::new(
+                            &mut self.watch_recursive,
+                            tr(
+                                lang,
+                                "하위 폴더 포함 감시",
+                                "Include subfolders",
+                                "サブフォルダも監視",
+                            ),
+                        ),
                     )
                     .changed()
                 {
@@ -1326,7 +1668,12 @@ impl FfenApp {
                         !self.watch_active,
                         egui::Checkbox::new(
                             &mut self.watch_encrypt_existing,
-                            "시작 시 기존 파일 일괄 암호화",
+                            tr(
+                                lang,
+                                "시작 시 기존 파일 일괄 암호화",
+                                "Encrypt existing files on start",
+                                "開始時に既存ファイルを一括暗号化",
+                            ),
                         ),
                     )
                     .changed()
@@ -1336,9 +1683,13 @@ impl FfenApp {
 
                 if let Some(active_out) = &self.active_watch_output_dir {
                     ui.label(
-                        RichText::new(format!("→ 출력: {}", active_out.display()))
-                            .size(11.5)
-                            .color(Color32::from_rgb(125, 211, 252)),
+                        RichText::new(format!(
+                            "→ {}: {}",
+                            tr(lang, "출력", "Output", "出力"),
+                            active_out.display()
+                        ))
+                        .size(11.5)
+                        .color(Color32::from_rgb(125, 211, 252)),
                     );
                 }
             });
@@ -1346,18 +1697,26 @@ impl FfenApp {
     }
 
     fn render_vault_list(&mut self, ui: &mut egui::Ui) {
+        let lang = self.language;
         section_card(ui, |ui| {
             let mut search_changed = false;
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("볼트 목록 ({})", self.vault_cache.len()))
-                        .size(14.5)
-                        .strong()
-                        .color(Color32::WHITE),
+                    RichText::new(format!(
+                        "{} ({})",
+                        tr(lang, "볼트 목록", "Vaults", "ボルト一覧"),
+                        self.vault_cache.len()
+                    ))
+                    .size(14.5)
+                    .strong()
+                    .color(Color32::WHITE),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .add_enabled(!self.busy, egui::Button::new("새로고침"))
+                        .add_enabled(
+                            !self.busy,
+                            egui::Button::new(tr(lang, "새로고침", "Refresh", "更新")),
+                        )
                         .clicked()
                     {
                         self.send_command(WorkerCommand::RefreshVaults);
@@ -1371,7 +1730,12 @@ impl FfenApp {
                     if ui
                         .add(
                             TextEdit::singleline(&mut self.vault_search)
-                                .hint_text("볼트 검색 (이름 또는 경로)...")
+                                .hint_text(tr(
+                                    lang,
+                                    "볼트 검색 (이름 또는 경로)...",
+                                    "Search vaults (name or path)...",
+                                    "ボルトを検索 (名前またはパス)...",
+                                ))
                                 .desired_width(240.0),
                         )
                         .changed()
@@ -1389,9 +1753,12 @@ impl FfenApp {
 
             if self.vault_cache.is_empty() {
                 ui.label(
-                    RichText::new(
+                    RichText::new(tr(
+                        lang,
                         "등록된 볼트가 없습니다. 파일이나 폴더를 드래그 앤 드롭하여 첫 번째 볼트를 생성하세요.",
-                    )
+                        "No vaults registered yet. Drag and drop a file or folder to create your first vault.",
+                        "登録されたボルトがありません。ファイルまたはフォルダをドラッグ＆ドロップして最初のボルトを作成してください。",
+                    ))
                     .size(12.5)
                     .color(Color32::from_rgb(148, 163, 184)),
                 );
@@ -1400,9 +1767,14 @@ impl FfenApp {
 
             if self.filtered_vault_indices.is_empty() {
                 ui.label(
-                    RichText::new("검색 조건과 일치하는 볼트가 없습니다.")
-                        .size(12.5)
-                        .color(Color32::from_rgb(148, 163, 184)),
+                    RichText::new(tr(
+                        lang,
+                        "검색 조건과 일치하는 볼트가 없습니다.",
+                        "No vaults match your search query.",
+                        "検索条件に一致するボルトがありません。",
+                    ))
+                    .size(12.5)
+                    .color(Color32::from_rgb(148, 163, 184)),
                 );
                 return;
             }
@@ -1428,17 +1800,17 @@ impl FfenApp {
                         let vault_id = vault.id;
                         let (layer_label, badge_bg, badge_fg) = match vault.kind {
                             KeyEntryKind::OuterWrapper => (
-                                "3중 폴더",
+                                tr(lang, "3중 폴더", "3-Layer Folder", "3層フォルダ"),
                                 Color32::from_rgb(49, 46, 129),
                                 Color32::from_rgb(165, 180, 252),
                             ),
                             KeyEntryKind::Folder => (
-                                "2중 파일",
+                                tr(lang, "2중 파일", "2-Layer File", "2層ファイル"),
                                 Color32::from_rgb(19, 78, 74),
                                 Color32::from_rgb(94, 234, 212),
                             ),
                             KeyEntryKind::File => (
-                                "단일 파일",
+                                tr(lang, "단일 파일", "Single File", "単一ファイル"),
                                 Color32::from_rgb(39, 46, 60),
                                 Color32::from_rgb(203, 213, 225),
                             ),
@@ -1496,13 +1868,16 @@ impl FfenApp {
                                             .add_enabled(
                                                 !busy,
                                                 egui::Button::new(
-                                                    RichText::new("삭제")
+                                                    RichText::new(tr(lang, "삭제", "Delete", "削除"))
                                                         .color(Color32::from_rgb(248, 113, 113)),
                                                 ),
                                             )
-                                            .on_hover_text(
+                                            .on_hover_text(tr(
+                                                lang,
                                                 "Keystore 기록 삭제 또는 .ffen 파일까지 함께 삭제할지 선택합니다.",
-                                            )
+                                                "Choose to remove only the Keystore record or also delete the .ffen file.",
+                                                "Keystoreの記録のみ削除するか、.ffenファイルも一緒に削除するか選択します。",
+                                            ))
                                             .clicked()
                                         {
                                             open_delete_modal = Some(PendingVaultDelete {
@@ -1519,13 +1894,21 @@ impl FfenApp {
                                                 .add_enabled(
                                                     !busy,
                                                     egui::Button::new(
-                                                        RichText::new("경로 재지정")
-                                                            .color(Color32::from_rgb(251, 191, 36)),
+                                                        RichText::new(tr(
+                                                            lang,
+                                                            "경로 재지정",
+                                                            "Relink",
+                                                            "パス再指定",
+                                                        ))
+                                                        .color(Color32::from_rgb(251, 191, 36)),
                                                     ),
                                                 )
-                                                .on_hover_text(
+                                                .on_hover_text(tr(
+                                                    lang,
                                                     "이동된 .ffen 파일을 선택해 Keystore 경로를 다시 연결합니다.",
-                                                )
+                                                    "Select a moved .ffen file to relink its path in the Keystore.",
+                                                    "移動した .ffen ファイルを選択してKeystoreのパスを再関連付けします。",
+                                                ))
                                                 .clicked()
                                         {
                                             if let Some(new_path) = rfd::FileDialog::new()
@@ -1539,11 +1922,19 @@ impl FfenApp {
                                         if ui
                                             .add_enabled(
                                                 !busy && has_path,
-                                                egui::Button::new("미리보기"),
+                                                egui::Button::new(tr(
+                                                    lang,
+                                                    "미리보기",
+                                                    "Preview",
+                                                    "プレビュー",
+                                                )),
                                             )
-                                            .on_hover_text(
+                                            .on_hover_text(tr(
+                                                lang,
                                                 "볼트 내부 파일 목록을 확인하고 원하는 파일만 선택 복호화합니다.",
-                                            )
+                                                "Inspect files inside the vault and selectively decrypt specific files.",
+                                                "ボルト内のファイル一覧を確認し、必要なファイルのみを選択復号します。",
+                                            ))
                                             .clicked()
                                         {
                                             if let Some(path_str) = &vault.vault_path {
@@ -1554,12 +1945,30 @@ impl FfenApp {
                                         let btn = ui
                                             .add_enabled(
                                                 !busy && has_path,
-                                                egui::Button::new(RichText::new("복호화").strong()),
+                                                egui::Button::new(
+                                                    RichText::new(tr(
+                                                        lang,
+                                                        "복호화",
+                                                        "Decrypt",
+                                                        "復号",
+                                                    ))
+                                                    .strong(),
+                                                ),
                                             )
                                             .on_disabled_hover_text(if !has_path {
-                                                "원래 경로에서 .ffen 파일을 찾을 수 없습니다."
+                                                tr(
+                                                    lang,
+                                                    "원래 경로에서 .ffen 파일을 찾을 수 없습니다.",
+                                                    "Could not find the .ffen file at its original path.",
+                                                    "元のパスで .ffen ファイルが見つかりません。",
+                                                )
                                             } else {
-                                                "다른 작업이 진행 중입니다."
+                                                tr(
+                                                    lang,
+                                                    "다른 작업이 진행 중입니다.",
+                                                    "Another operation is in progress.",
+                                                    "別の処理が進行中です。",
+                                                )
                                             });
 
                                         if btn.clicked() {
@@ -1594,10 +2003,11 @@ impl FfenApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
-        // 1. 일반 설정 카드
+        let lang = self.language;
+        // 1. General Settings Card
         section_card(ui, |ui| {
             ui.label(
-                RichText::new("일반 설정")
+                RichText::new(tr(lang, "일반 설정", "General Settings", "一般設定"))
                     .size(15.0)
                     .strong()
                     .color(Color32::WHITE),
@@ -1609,7 +2019,12 @@ impl FfenApp {
             if ui
                 .checkbox(
                     &mut self.minimize_to_tray_on_close,
-                    "창 닫기(X) 시 시스템 트레이로 최소화",
+                    tr(
+                        lang,
+                        "창 닫기(X) 시 시스템 트레이로 최소화",
+                        "Minimize to system tray when closing window (X)",
+                        "ウィンドウを閉じる(X)ときにシステムトレイに最小化",
+                    ),
                 )
                 .changed()
             {
@@ -1617,23 +2032,37 @@ impl FfenApp {
             }
             if self.tray.is_none() {
                 ui.label(
-                    RichText::new("참고: 현재 환경에서는 시스템 트레이를 사용할 수 없어 일반 종료로 동작합니다.")
-                        .size(11.5)
-                        .color(Color32::from_rgb(251, 191, 36)),
+                    RichText::new(tr(
+                        lang,
+                        "참고: 현재 환경에서는 시스템 트레이를 사용할 수 없어 일반 종료로 동작합니다.",
+                        "Note: System tray is unavailable in this environment; closing will exit normally.",
+                        "注: 現在の環境ではシステムトレイを利用できないため、通常終了として動作します。",
+                    ))
+                    .size(11.5)
+                    .color(Color32::from_rgb(251, 191, 36)),
                 );
             }
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label("유휴 자동 잠금:");
+                ui.label(tr(
+                    lang,
+                    "유휴 자동 잠금:",
+                    "Idle Auto-lock:",
+                    "無操作自動ロック:",
+                ));
                 let mut changed = false;
                 egui::ComboBox::from_id_salt("settings_auto_lock_selector")
-                    .selected_text(self.auto_lock.label())
+                    .selected_text(self.auto_lock.label_in(lang))
                     .width(130.0)
                     .show_ui(ui, |ui| {
                         for option in AutoLockTimeout::ALL {
                             if ui
-                                .selectable_value(&mut self.auto_lock, option, option.label())
+                                .selectable_value(
+                                    &mut self.auto_lock,
+                                    option,
+                                    option.label_in(lang),
+                                )
                                 .changed()
                             {
                                 changed = true;
@@ -1649,9 +2078,14 @@ impl FfenApp {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("설정 파일 경로:")
-                        .size(12.0)
-                        .color(Color32::from_rgb(148, 163, 184)),
+                    RichText::new(tr(
+                        lang,
+                        "설정 파일 경로:",
+                        "Config File Path:",
+                        "設定ファイルパス:",
+                    ))
+                    .size(12.0)
+                    .color(Color32::from_rgb(148, 163, 184)),
                 );
                 ui.label(
                     RichText::new(self.config_path.display().to_string())
@@ -1664,19 +2098,27 @@ impl FfenApp {
 
         ui.add_space(10.0);
 
-        // 2. 마스터 비밀번호 변경 카드
+        // 2. Master Password Change Card
         section_card(ui, |ui| {
             ui.label(
-                RichText::new("마스터 비밀번호 변경")
-                    .size(15.0)
-                    .strong()
-                    .color(Color32::WHITE),
+                RichText::new(tr(
+                    lang,
+                    "마스터 비밀번호 변경",
+                    "Change Master Password",
+                    "マスターパスワードの変更",
+                ))
+                .size(15.0)
+                .strong()
+                .color(Color32::WHITE),
             );
             ui.add_space(4.0);
             ui.label(
-                RichText::new(
+                RichText::new(tr(
+                    lang,
                     "현재 마스터 비밀번호를 확인한 뒤 새 비밀번호로 Keystore를 재암호화합니다. (최소 8자 이상)",
-                )
+                    "Verify your current master password and re-encrypt the Keystore with a new password. (Min 8 characters)",
+                    "現在のマスターパスワードを確認した後、新しいパスワードでKeystoreを再暗号化します。(8文字以上)",
+                ))
                 .size(12.0)
                 .color(Color32::from_rgb(148, 163, 184)),
             );
@@ -1684,62 +2126,119 @@ impl FfenApp {
             ui.separator();
             ui.add_space(8.0);
 
-            ui.label("현재 비밀번호");
+            ui.label(tr(
+                lang,
+                "현재 비밀번호",
+                "Current Password",
+                "現在のパスワード",
+            ));
             ui.add_enabled(
                 !self.busy,
                 TextEdit::singleline(&mut self.pw_current)
                     .password(!self.pw_show)
-                    .hint_text("현재 마스터 비밀번호")
+                    .hint_text(tr(
+                        lang,
+                        "현재 마스터 비밀번호",
+                        "Current master password",
+                        "現在のマスターパスワード",
+                    ))
                     .desired_width(360.0),
             );
 
             ui.add_space(6.0);
-            ui.label("새 비밀번호");
+            ui.label(tr(lang, "새 비밀번호", "New Password", "新しいパスワード"));
             ui.add_enabled(
                 !self.busy,
                 TextEdit::singleline(&mut self.pw_new)
                     .password(!self.pw_show)
-                    .hint_text("8자 이상의 새 마스터 비밀번호")
+                    .hint_text(tr(
+                        lang,
+                        "8자 이상의 새 마스터 비밀번호",
+                        "New master password (at least 8 characters)",
+                        "8文字以上の新しいマスターパスワード",
+                    ))
                     .desired_width(360.0),
             );
 
             ui.add_space(6.0);
-            ui.label("새 비밀번호 확인");
+            ui.label(tr(
+                lang,
+                "새 비밀번호 확인",
+                "Confirm New Password",
+                "新しいパスワードの確認",
+            ));
             ui.add_enabled(
                 !self.busy,
                 TextEdit::singleline(&mut self.pw_confirm)
                     .password(!self.pw_show)
-                    .hint_text("새 마스터 비밀번호를 다시 입력하세요")
+                    .hint_text(tr(
+                        lang,
+                        "새 마스터 비밀번호를 다시 입력하세요",
+                        "Re-enter the new master password",
+                        "新しいマスターパスワードをもう一度入力してください",
+                    ))
                     .desired_width(360.0),
             );
 
             ui.add_space(6.0);
-            ui.checkbox(&mut self.pw_show, "비밀번호 표시");
+            ui.checkbox(
+                &mut self.pw_show,
+                tr(lang, "비밀번호 표시", "Show password", "パスワードを表示"),
+            );
 
             ui.add_space(10.0);
             if ui
                 .add_enabled(
                     !self.busy,
                     egui::Button::new(
-                        RichText::new("비밀번호 변경")
-                            .strong()
-                            .color(Color32::from_rgb(10, 20, 24)),
+                        RichText::new(tr(
+                            lang,
+                            "비밀번호 변경",
+                            "Change Password",
+                            "パスワードを変更",
+                        ))
+                        .strong()
+                        .color(Color32::from_rgb(10, 20, 24)),
                     )
                     .fill(Color32::from_rgb(45, 212, 191)),
                 )
                 .clicked()
             {
                 if self.pw_current.is_empty() {
-                    self.pw_change_status =
-                        Some((false, "현재 마스터 비밀번호를 입력하세요.".into()));
-                } else if self.pw_new.chars().count() < MIN_PASSWORD_LEN {
                     self.pw_change_status = Some((
                         false,
-                        format!("새 비밀번호는 최소 {MIN_PASSWORD_LEN}자 이상이어야 합니다."),
+                        tr(
+                            lang,
+                            "현재 마스터 비밀번호를 입력하세요.",
+                            "Please enter your current master password.",
+                            "現在のマスターパスワードを入力してください。",
+                        )
+                        .into(),
                     ));
+                } else if self.pw_new.chars().count() < MIN_PASSWORD_LEN {
+                    let msg = match lang {
+                        Language::Korean => {
+                            format!("새 비밀번호는 최소 {MIN_PASSWORD_LEN}자 이상이어야 합니다.")
+                        }
+                        Language::English => {
+                            format!("New password must be at least {MIN_PASSWORD_LEN} characters long.")
+                        }
+                        Language::Japanese => {
+                            format!("新しいパスワードは{MIN_PASSWORD_LEN}文字以上である必要があります。")
+                        }
+                    };
+                    self.pw_change_status = Some((false, msg));
                 } else if self.pw_new != self.pw_confirm {
-                    self.pw_change_status =
-                        Some((false, "새 비밀번호와 비밀번호 확인이 일치하지 않습니다.".into()));
+                    self.pw_change_status = Some((
+                        false,
+                        tr(
+                            lang,
+                            "새 비밀번호와 비밀번호 확인이 일치하지 않습니다.",
+                            "New password and confirmation do not match.",
+                            "新しいパスワードと確認用パスワードが一致しません。",
+                        )
+                        .into(),
+                    ));
                 } else {
                     self.pw_change_status = None;
                     let current_password = std::mem::take(&mut self.pw_current);
@@ -1766,19 +2265,27 @@ impl FfenApp {
 
         ui.add_space(10.0);
 
-        // 3. Keystore 백업 카드
+        // 3. Keystore Backup Card
         section_card(ui, |ui| {
             ui.label(
-                RichText::new("Keystore 백업")
-                    .size(15.0)
-                    .strong()
-                    .color(Color32::WHITE),
+                RichText::new(tr(
+                    lang,
+                    "Keystore 백업",
+                    "Keystore Backup",
+                    "Keystore バックアップ",
+                ))
+                .size(15.0)
+                .strong()
+                .color(Color32::WHITE),
             );
             ui.add_space(4.0);
             ui.label(
-                RichText::new(
+                RichText::new(tr(
+                    lang,
                     "현재 암호화된 Keystore 데이터베이스 파일을 안전한 위치에 백업합니다. 잠금 화면의 '백업 Keystore 가져오기'로 복원할 수 있습니다.",
-                )
+                    "Back up the encrypted Keystore database file to a safe location. You can restore it via 'Import Backup Keystore' on the lock screen.",
+                    "暗号化されたKeystoreデータベースファイルを安全な場所にバックアップします。ロック画面の「バックアップKeystoreをインポート」から復元できます。",
+                ))
                 .size(12.0)
                 .color(Color32::from_rgb(148, 163, 184)),
             );
@@ -1788,9 +2295,14 @@ impl FfenApp {
 
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("현재 Keystore 경로:")
-                        .size(12.0)
-                        .color(Color32::from_rgb(148, 163, 184)),
+                    RichText::new(tr(
+                        lang,
+                        "현재 Keystore 경로:",
+                        "Current Keystore Path:",
+                        "現在のKeystoreパス:",
+                    ))
+                    .size(12.0)
+                    .color(Color32::from_rgb(148, 163, 184)),
                 );
                 ui.label(
                     RichText::new(self.keystore_path.display().to_string())
@@ -1804,7 +2316,15 @@ impl FfenApp {
             if ui
                 .add_enabled(
                     !self.busy,
-                    egui::Button::new(RichText::new("Keystore 백업 내보내기").strong()),
+                    egui::Button::new(
+                        RichText::new(tr(
+                            lang,
+                            "Keystore 백업 내보내기",
+                            "Export Keystore Backup",
+                            "Keystoreバックアップをエクスポート",
+                        ))
+                        .strong(),
+                    ),
                 )
                 .clicked()
             {
@@ -1822,15 +2342,23 @@ impl FfenApp {
             ui.add_space(8.0);
 
             ui.label(
-                RichText::new("Keystore 자동 백업 폴더")
-                    .size(13.0)
-                    .strong()
-                    .color(Color32::from_rgb(226, 232, 240)),
+                RichText::new(tr(
+                    lang,
+                    "Keystore 자동 백업 폴더",
+                    "Keystore Auto-Backup Folder",
+                    "Keystore 自動バックアップフォルダ",
+                ))
+                .size(13.0)
+                .strong()
+                .color(Color32::from_rgb(226, 232, 240)),
             );
             ui.label(
-                RichText::new(
+                RichText::new(tr(
+                    lang,
                     "지정해 두면 새 볼트가 생성되거나 Keystore가 변경될 때마다 keystore_auto_backup.ffen.db 파일을 자동으로 갱신합니다.",
-                )
+                    "When configured, automatically updates keystore_auto_backup.ffen.db whenever a new vault is created or the Keystore changes.",
+                    "設定しておくと、新しいボルトが作成されるかKeystoreが変更されるたびに keystore_auto_backup.ffen.db を自動更新します。",
+                ))
                 .size(11.5)
                 .color(Color32::from_rgb(148, 163, 184)),
             );
@@ -1840,7 +2368,9 @@ impl FfenApp {
                     .auto_backup_dir
                     .as_ref()
                     .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "(사용 안 함)".to_string());
+                    .unwrap_or_else(|| {
+                        tr(lang, "(사용 안 함)", "(Disabled)", "(無効)").to_string()
+                    });
                 ui.label(
                     RichText::new(backup_display)
                         .monospace()
@@ -1848,7 +2378,15 @@ impl FfenApp {
                         .color(Color32::from_rgb(203, 213, 225)),
                 );
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("자동 백업 폴더 선택..."))
+                    .add_enabled(
+                        !self.busy,
+                        egui::Button::new(tr(
+                            lang,
+                            "자동 백업 폴더 선택...",
+                            "Select Auto-Backup Folder...",
+                            "自動バックアップフォルダを選択...",
+                        )),
+                    )
                     .clicked()
                 {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
@@ -1859,7 +2397,15 @@ impl FfenApp {
                 }
                 if self.auto_backup_dir.is_some()
                     && ui
-                        .add_enabled(!self.busy, egui::Button::new("자동 백업 해제"))
+                        .add_enabled(
+                            !self.busy,
+                            egui::Button::new(tr(
+                                lang,
+                                "자동 백업 해제",
+                                "Disable Auto-Backup",
+                                "自動バックアップを解除",
+                            )),
+                        )
                         .clicked()
                 {
                     self.auto_backup_dir = None;
@@ -1871,19 +2417,27 @@ impl FfenApp {
 
         ui.add_space(10.0);
 
-        // 4. 복구 키(Recovery Key) 재발급 카드
+        // 4. Recovery Key Rotation Card
         section_card(ui, |ui| {
             ui.label(
-                RichText::new("복구 키(Recovery Key) 재발급")
-                    .size(15.0)
-                    .strong()
-                    .color(Color32::WHITE),
+                RichText::new(tr(
+                    lang,
+                    "복구 키(Recovery Key) 재발급",
+                    "Rotate Recovery Key",
+                    "リカバリーキーの再発行",
+                ))
+                .size(15.0)
+                .strong()
+                .color(Color32::WHITE),
             );
             ui.add_space(4.0);
             ui.label(
-                RichText::new(
+                RichText::new(tr(
+                    lang,
                     "현재 마스터 비밀번호를 확인한 뒤 새로운 256비트 복구 키를 발급합니다. 기존 복구 키는 즉시 무효화되며 새 복구 키는 1회만 표시됩니다.",
-                )
+                    "Verify your current master password to issue a new 256-bit recovery key. The previous key is invalidated immediately and the new key is shown only once.",
+                    "現在のマスターパスワードを確認した後、新しい256ビットリカバリーキーを発行します。以前のキーは即座に無効化され、新しいキーは1回のみ表示されます。",
+                ))
                 .size(12.0)
                 .color(Color32::from_rgb(148, 163, 184)),
             );
@@ -1891,30 +2445,53 @@ impl FfenApp {
             ui.separator();
             ui.add_space(8.0);
 
-            ui.label("현재 마스터 비밀번호 확인");
+            ui.label(tr(
+                lang,
+                "현재 마스터 비밀번호 확인",
+                "Confirm Current Master Password",
+                "現在のマスターパスワードを確認",
+            ));
             ui.horizontal(|ui| {
                 ui.add_enabled(
                     !self.busy,
                     TextEdit::singleline(&mut self.rk_rotate_password)
                         .password(!self.pw_show)
-                        .hint_text("현재 마스터 비밀번호를 입력하세요")
+                        .hint_text(tr(
+                            lang,
+                            "현재 마스터 비밀번호를 입력하세요",
+                            "Enter your current master password",
+                            "現在のマスターパスワードを入力してください",
+                        ))
                         .desired_width(300.0),
                 );
                 if ui
                     .add_enabled(
                         !self.busy,
                         egui::Button::new(
-                            RichText::new("새 복구 키 재발급")
-                                .strong()
-                                .color(Color32::from_rgb(10, 20, 24)),
+                            RichText::new(tr(
+                                lang,
+                                "새 복구 키 재발급",
+                                "Issue New Recovery Key",
+                                "新しいリカバリーキーを発行",
+                            ))
+                            .strong()
+                            .color(Color32::from_rgb(10, 20, 24)),
                         )
                         .fill(Color32::from_rgb(245, 158, 11)),
                     )
                     .clicked()
                 {
                     if self.rk_rotate_password.is_empty() {
-                        self.rk_rotate_status =
-                            Some((false, "현재 마스터 비밀번호를 입력하세요.".into()));
+                        self.rk_rotate_status = Some((
+                            false,
+                            tr(
+                                lang,
+                                "현재 마스터 비밀번호를 입력하세요.",
+                                "Please enter your current master password.",
+                                "現在のマスターパスワードを入力してください。",
+                            )
+                            .into(),
+                        ));
                     } else {
                         self.rk_rotate_status = None;
                         let current_password = std::mem::take(&mut self.rk_rotate_password);
@@ -1936,10 +2513,166 @@ impl FfenApp {
         });
     }
 
+    fn render_language_tab(&mut self, ui: &mut egui::Ui) {
+        let lang = self.language;
+
+        section_card(ui, |ui| {
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "언어 설정 (Language / 言語)",
+                    "Language Settings",
+                    "言語設定 (Language)",
+                ))
+                .size(16.0)
+                .strong()
+                .color(Color32::WHITE),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "인터페이스에 표시할 언어를 선택하세요. 선택한 즉시 화면에 적용되며 설정 파일에 자동 저장됩니다.",
+                    "Choose the display language for the interface. Changes apply immediately and are saved automatically.",
+                    "インターフェースの表示言語を選択してください。選択すると即座に反映され、設定ファイルに自動保存されます。",
+                ))
+                .size(12.5)
+                .color(Color32::from_rgb(148, 163, 184)),
+            );
+        });
+
+        ui.add_space(10.0);
+
+        let mut selected_language: Option<Language> = None;
+
+        for option in Language::ALL {
+            let is_active = self.language == option;
+            let (title_sub, description) = match option {
+                Language::Korean => (
+                    "Korean",
+                    "모든 메뉴, 설정, 대화 상자 및 사용 설명서를 한국어로 표시합니다.",
+                ),
+                Language::English => (
+                    "English",
+                    "Display all menus, settings, dialogs, and the user manual in English.",
+                ),
+                Language::Japanese => (
+                    "Japanese",
+                    "すべてのメニュー、設定、ダイアログ、使い方ガイドを日本語で表示します。",
+                ),
+            };
+
+            let (fill, stroke) = if is_active {
+                (
+                    Color32::from_rgb(16, 44, 48),
+                    Stroke::new(1.5_f32, Color32::from_rgb(45, 212, 191)),
+                )
+            } else {
+                (
+                    Color32::from_rgb(22, 27, 37),
+                    Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 66)),
+                )
+            };
+
+            let frame_resp = Frame::new()
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(option.native_name())
+                                        .size(16.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                ui.label(
+                                    RichText::new(format!("({title_sub})"))
+                                        .size(12.5)
+                                        .color(Color32::from_rgb(148, 163, 184)),
+                                );
+                                status_badge(
+                                    ui,
+                                    option.code(),
+                                    Color32::from_rgb(34, 40, 52),
+                                    Color32::from_rgb(203, 213, 225),
+                                );
+                                if is_active {
+                                    status_badge(
+                                        ui,
+                                        tr(lang, "사용 중", "Active", "使用中"),
+                                        Color32::from_rgb(16, 62, 52),
+                                        Color32::from_rgb(52, 211, 153),
+                                    );
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(description)
+                                    .size(12.5)
+                                    .color(Color32::from_rgb(203, 213, 225)),
+                            );
+                        });
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if is_active {
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new(
+                                        RichText::new(tr(
+                                            lang,
+                                            "선택됨",
+                                            "Selected",
+                                            "選択中",
+                                        ))
+                                        .strong()
+                                        .color(Color32::from_rgb(94, 234, 212)),
+                                    )
+                                    .min_size(egui::vec2(84.0, 30.0)),
+                                );
+                            } else if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(tr(lang, "선택", "Select", "選択"))
+                                            .strong()
+                                            .color(Color32::from_rgb(10, 20, 24)),
+                                    )
+                                    .fill(Color32::from_rgb(45, 212, 191))
+                                    .min_size(egui::vec2(84.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                selected_language = Some(option);
+                            }
+                        });
+                    });
+                });
+
+            if !is_active && frame_resp.response.interact(egui::Sense::click()).clicked() {
+                selected_language = Some(option);
+            }
+
+            ui.add_space(8.0);
+        }
+
+        if let Some(new_lang) = selected_language {
+            if new_lang != self.language {
+                self.language = new_lang;
+                self.refresh_vault_subtitles();
+                self.save_config();
+            }
+        }
+    }
+
     fn render_delete_original_modal(&mut self, ctx: &egui::Context) {
         let Some(pending_snapshot) = self.pending_original_delete.clone() else {
             return;
         };
+        let lang = self.language;
 
         // Dim background and absorb stray pointer clicks while modal is open.
         let screen_rect = ctx.screen_rect();
@@ -1955,8 +2688,18 @@ impl FfenApp {
             });
 
         let title = match pending_snapshot.step {
-            DeleteOriginalStep::ConfirmDelete => "원본 파일 삭제 확인",
-            DeleteOriginalStep::ChooseMethod => "원본 삭제 방식 선택",
+            DeleteOriginalStep::ConfirmDelete => tr(
+                lang,
+                "원본 파일 삭제 확인",
+                "Confirm Original Deletion",
+                "元ファイルの削除確認",
+            ),
+            DeleteOriginalStep::ChooseMethod => tr(
+                lang,
+                "원본 삭제 방식 선택",
+                "Choose Deletion Method",
+                "削除方法の選択",
+            ),
         };
 
         enum ModalAction {
@@ -1994,9 +2737,12 @@ impl FfenApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.label(
-                                    RichText::new(
+                                    RichText::new(tr(
+                                        lang,
                                         "암호화 및 무결성 검증(AEAD + SHA-256)이 완료되었습니다.",
-                                    )
+                                        "Encryption and integrity verification (AEAD + SHA-256) completed.",
+                                        "暗号化および整合性検証(AEAD + SHA-256)が完了しました。",
+                                    ))
                                     .size(12.5)
                                     .strong()
                                     .color(Color32::from_rgb(94, 234, 212)),
@@ -2005,13 +2751,27 @@ impl FfenApp {
 
                         ui.add_space(10.0);
 
-                        let prompt_text = if pending_snapshot.paths.len() == 1 {
-                            "암호화된 원본 항목을 삭제하시겠습니까?".to_string()
-                        } else {
-                            format!(
-                                "암호화된 원본 항목 {}개를 삭제하시겠습니까?",
-                                pending_snapshot.paths.len()
+                        let count = pending_snapshot.paths.len();
+                        let prompt_text = if count == 1 {
+                            tr(
+                                lang,
+                                "암호화된 원본 항목을 삭제하시겠습니까?",
+                                "Do you want to delete the encrypted original item?",
+                                "暗号化した元の項目を削除しますか？",
                             )
+                            .to_string()
+                        } else {
+                            match lang {
+                                Language::Korean => {
+                                    format!("암호화된 원본 항목 {count}개를 삭제하시겠습니까?")
+                                }
+                                Language::English => {
+                                    format!("Do you want to delete the {count} encrypted original items?")
+                                }
+                                Language::Japanese => {
+                                    format!("暗号化した元の項目 {count}件を削除しますか？")
+                                }
+                            }
                         };
                         ui.label(
                             RichText::new(prompt_text)
@@ -2021,7 +2781,7 @@ impl FfenApp {
                         );
 
                         ui.add_space(8.0);
-                        render_delete_target_list(ui, &pending_snapshot.paths);
+                        render_delete_target_list(ui, &pending_snapshot.paths, lang);
 
                         ui.add_space(12.0);
                         ui.separator();
@@ -2031,7 +2791,7 @@ impl FfenApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("삭제")
+                                        RichText::new(tr(lang, "삭제", "Delete", "削除"))
                                             .strong()
                                             .color(Color32::WHITE),
                                     )
@@ -2047,8 +2807,16 @@ impl FfenApp {
 
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("보존 (삭제 안 함)").strong())
-                                        .min_size(egui::vec2(130.0, 32.0)),
+                                    egui::Button::new(
+                                        RichText::new(tr(
+                                            lang,
+                                            "보존 (삭제 안 함)",
+                                            "Keep (Do Not Delete)",
+                                            "保持 (削除しない)",
+                                        ))
+                                        .strong(),
+                                    )
+                                    .min_size(egui::vec2(130.0, 32.0)),
                                 )
                                 .clicked()
                             {
@@ -2057,13 +2825,27 @@ impl FfenApp {
                         });
                     }
                     DeleteOriginalStep::ChooseMethod => {
-                        let prompt_text = if pending_snapshot.paths.len() == 1 {
-                            "원본 항목을 어떤 방식으로 삭제하시겠습니까?".to_string()
-                        } else {
-                            format!(
-                                "원본 항목 {}개를 어떤 방식으로 삭제하시겠습니까?",
-                                pending_snapshot.paths.len()
+                        let count = pending_snapshot.paths.len();
+                        let prompt_text = if count == 1 {
+                            tr(
+                                lang,
+                                "원본 항목을 어떤 방식으로 삭제하시겠습니까?",
+                                "How would you like to delete the original item?",
+                                "元の項目をどの方法で削除しますか？",
                             )
+                            .to_string()
+                        } else {
+                            match lang {
+                                Language::Korean => {
+                                    format!("원본 항목 {count}개를 어떤 방식으로 삭제하시겠습니까?")
+                                }
+                                Language::English => {
+                                    format!("How would you like to delete the {count} original items?")
+                                }
+                                Language::Japanese => {
+                                    format!("元の項目 {count}件をどの方法で削除しますか？")
+                                }
+                            }
                         };
                         ui.label(
                             RichText::new(prompt_text)
@@ -2073,7 +2855,7 @@ impl FfenApp {
                         );
 
                         ui.add_space(8.0);
-                        render_delete_target_list(ui, &pending_snapshot.paths);
+                        render_delete_target_list(ui, &pending_snapshot.paths, lang);
 
                         ui.add_space(10.0);
 
@@ -2085,25 +2867,34 @@ impl FfenApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.label(
-                                    RichText::new(
+                                    RichText::new(tr(
+                                        lang,
                                         "• 휴지통으로 이동: 휴지통에서 필요 시 원본을 복원할 수 있습니다.",
-                                    )
+                                        "• Move to Recycle Bin: You can restore the original from the Recycle Bin if needed.",
+                                        "• ゴミ箱へ移動: 必要に応じてゴミ箱から元のファイルを復元できます。",
+                                    ))
                                     .size(12.0)
                                     .color(Color32::from_rgb(226, 232, 240)),
                                 );
                                 ui.add_space(3.0);
                                 ui.label(
-                                    RichText::new(
+                                    RichText::new(tr(
+                                        lang,
                                         "• 완전히 삭제: 디스크에서 즉시 영구 삭제되며 복구할 수 없습니다.",
-                                    )
+                                        "• Delete Permanently: Immediately and permanently removed from disk; cannot be recovered.",
+                                        "• 完全に削除: ディスクから即座に完全削除され、復元できません。",
+                                    ))
                                     .size(12.0)
                                     .color(Color32::from_rgb(253, 186, 116)),
                                 );
                                 ui.add_space(3.0);
                                 ui.label(
-                                    RichText::new(
+                                    RichText::new(tr(
+                                        lang,
                                         "• 보안 삭제 (덮어쓰기): 난수·0으로 덮어쓴 뒤 삭제합니다. (SSD는 웨어 레벨링 특성상 완전 소거가 보장되지 않을 수 있음)",
-                                    )
+                                        "• Secure Wipe (Overwrite): Overwrites with random bytes and zeros before removal. (SSD wear-leveling may not guarantee complete erasure)",
+                                        "• 完全消去 (上書き): 乱数と0で上書きしてから削除します。(SSDはウェアレベリングの特性上、完全消去が保証されない場合があります)",
+                                    ))
                                     .size(11.5)
                                     .color(Color32::from_rgb(252, 165, 165)),
                                 );
@@ -2116,8 +2907,13 @@ impl FfenApp {
                         ui.horizontal(|ui| {
                             if ui
                                 .add(
-                                    egui::Button::new("뒤로 (Esc)")
-                                        .min_size(egui::vec2(76.0, 32.0)),
+                                    egui::Button::new(tr(
+                                        lang,
+                                        "뒤로 (Esc)",
+                                        "Back (Esc)",
+                                        "戻る (Esc)",
+                                    ))
+                                    .min_size(egui::vec2(76.0, 32.0)),
                                 )
                                 .clicked()
                             {
@@ -2128,14 +2924,24 @@ impl FfenApp {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("보안 삭제")
-                                                .strong()
-                                                .color(Color32::from_rgb(254, 226, 226)),
+                                            RichText::new(tr(
+                                                lang,
+                                                "보안 삭제",
+                                                "Secure Wipe",
+                                                "完全消去",
+                                            ))
+                                            .strong()
+                                            .color(Color32::from_rgb(254, 226, 226)),
                                         )
                                         .fill(Color32::from_rgb(127, 29, 29))
                                         .min_size(egui::vec2(86.0, 32.0)),
                                     )
-                                    .on_hover_text("난수 + 0으로 덮어쓴 뒤 영구 삭제합니다.")
+                                    .on_hover_text(tr(
+                                        lang,
+                                        "난수 + 0으로 덮어쓴 뒤 영구 삭제합니다.",
+                                        "Overwrites with random bytes and zeros before permanent deletion.",
+                                        "乱数と0で上書きした後、完全に削除します。",
+                                    ))
                                     .clicked()
                                 {
                                     action = Some(ModalAction::DeleteWithMode(
@@ -2148,9 +2954,14 @@ impl FfenApp {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("완전히 삭제")
-                                                .strong()
-                                                .color(Color32::from_rgb(254, 226, 226)),
+                                            RichText::new(tr(
+                                                lang,
+                                                "완전히 삭제",
+                                                "Delete Permanently",
+                                                "完全に削除",
+                                            ))
+                                            .strong()
+                                            .color(Color32::from_rgb(254, 226, 226)),
                                         )
                                         .fill(Color32::from_rgb(185, 28, 28))
                                         .min_size(egui::vec2(96.0, 32.0)),
@@ -2167,9 +2978,14 @@ impl FfenApp {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("휴지통으로 이동")
-                                                .strong()
-                                                .color(Color32::from_rgb(10, 20, 24)),
+                                            RichText::new(tr(
+                                                lang,
+                                                "휴지통으로 이동",
+                                                "Recycle Bin",
+                                                "ゴミ箱へ移動",
+                                            ))
+                                            .strong()
+                                            .color(Color32::from_rgb(10, 20, 24)),
                                         )
                                         .fill(Color32::from_rgb(45, 212, 191))
                                         .min_size(egui::vec2(118.0, 32.0)),
@@ -2185,7 +3001,7 @@ impl FfenApp {
 
                                 if ui
                                     .add(
-                                        egui::Button::new("취소")
+                                        egui::Button::new(tr(lang, "취소", "Cancel", "キャンセル"))
                                             .min_size(egui::vec2(56.0, 32.0)),
                                     )
                                     .clicked()
@@ -2202,7 +3018,15 @@ impl FfenApp {
             match act {
                 ModalAction::Keep => {
                     self.pending_original_delete = None;
-                    self.push_log(LogLevel::Info, "원본 항목을 삭제하지 않고 보존했습니다.");
+                    self.push_log(
+                        LogLevel::Info,
+                        tr(
+                            lang,
+                            "원본 항목을 삭제하지 않고 보존했습니다.",
+                            "Kept original item(s) without deleting.",
+                            "元の項目を削除せずに保持しました。",
+                        ),
+                    );
                 }
                 ModalAction::ProceedToChooseMethod => {
                     if let Some(pending) = &mut self.pending_original_delete {
@@ -2230,6 +3054,7 @@ impl FfenApp {
         let Some(pending) = self.pending_vault_delete.clone() else {
             return;
         };
+        let lang = self.language;
 
         render_modal_backdrop(ctx, "vault_delete_modal_backdrop");
 
@@ -2244,104 +3069,148 @@ impl FfenApp {
             action = Some(VaultDeleteAction::Cancel);
         }
 
-        egui::Window::new("볼트 삭제 확인")
-            .id(egui::Id::new("vault_delete_modal_window"))
-            .order(egui::Order::Foreground)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .min_width(500.0)
-            .max_width(500.0)
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!("'{}' 볼트를 삭제하시겠습니까?", pending.original_name))
-                        .size(14.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
-                ui.add_space(6.0);
-                if let Some(p) = &pending.vault_path {
-                    ui.label(
-                        RichText::new(p.display().to_string())
-                            .monospace()
-                            .size(11.5)
-                            .color(Color32::from_rgb(148, 163, 184)),
-                    );
+        egui::Window::new(tr(
+            lang,
+            "볼트 삭제 확인",
+            "Confirm Vault Deletion",
+            "ボルトの削除確認",
+        ))
+        .id(egui::Id::new("vault_delete_modal_window"))
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .min_width(500.0)
+        .max_width(500.0)
+        .show(ctx, |ui| {
+            let prompt = match lang {
+                Language::Korean => {
+                    format!("'{}' 볼트를 삭제하시겠습니까?", pending.original_name)
                 }
-                ui.add_space(8.0);
-                Frame::new()
-                    .fill(Color32::from_rgb(42, 26, 20))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(217, 119, 6)))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(
-                                "주의: Keystore에서 키 기록을 삭제하면 백업이 없는 한 해당 .ffen 볼트를 다시 복호화할 수 없습니다.",
-                            )
-                            .size(12.0)
-                            .color(Color32::from_rgb(253, 186, 116)),
-                        );
-                    });
+                Language::English => {
+                    format!("Delete vault '{}'?", pending.original_name)
+                }
+                Language::Japanese => {
+                    format!("ボルト「{}」を削除しますか？", pending.original_name)
+                }
+            };
+            ui.label(
+                RichText::new(prompt)
+                    .size(14.0)
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+            ui.add_space(6.0);
+            if let Some(p) = &pending.vault_path {
+                ui.label(
+                    RichText::new(p.display().to_string())
+                        .monospace()
+                        .size(11.5)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                );
+            }
+            ui.add_space(8.0);
+            Frame::new()
+                .fill(Color32::from_rgb(42, 26, 20))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(217, 119, 6)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "주의: Keystore에서 키 기록을 삭제하면 백업이 없는 한 해당 .ffen 볼트를 다시 복호화할 수 없습니다.",
+                            "Warning: Deleting the key record from the Keystore makes the .ffen vault permanently undecryptable unless you have a backup.",
+                            "注意: Keystoreから鍵記録を削除すると、バックアップがない限りその .ffen ボルトを二度と復号できなくなります。",
+                        ))
+                        .size(12.0)
+                        .color(Color32::from_rgb(253, 186, 116)),
+                    );
+                });
 
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
 
-                ui.horizontal_wrapped(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(tr(lang, "취소 (Esc)", "Cancel (Esc)", "キャンセル (Esc)"))
+                            .min_size(egui::vec2(76.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    action = Some(VaultDeleteAction::Cancel);
+                }
+
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(tr(
+                                lang,
+                                "기록만 삭제",
+                                "Record Only",
+                                "記録のみ削除",
+                            ))
+                            .strong(),
+                        )
+                        .min_size(egui::vec2(96.0, 32.0)),
+                    )
+                    .on_hover_text(tr(
+                        lang,
+                        "Keystore 기록만 지우고 .ffen 파일은 디스크에 남깁니다.",
+                        "Removes only the Keystore record and keeps the .ffen file on disk.",
+                        "Keystoreの記録のみを削除し、.ffenファイルはディスクに残します。",
+                    ))
+                    .clicked()
+                {
+                    action = Some(VaultDeleteAction::RecordOnly);
+                }
+
+                if pending.file_exists {
                     if ui
-                        .add(egui::Button::new("취소 (Esc)").min_size(egui::vec2(76.0, 32.0)))
+                        .add(
+                            egui::Button::new(
+                                RichText::new(tr(
+                                    lang,
+                                    "기록 + .ffen 휴지통",
+                                    "Record + Trash .ffen",
+                                    "記録 + .ffenをゴミ箱へ",
+                                ))
+                                .strong()
+                                .color(Color32::from_rgb(10, 20, 24)),
+                            )
+                            .fill(Color32::from_rgb(45, 212, 191))
+                            .min_size(egui::vec2(138.0, 32.0)),
+                        )
                         .clicked()
                     {
-                        action = Some(VaultDeleteAction::Cancel);
+                        action = Some(VaultDeleteAction::WithFile(OriginalDeleteMode::Trash));
                     }
 
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("기록만 삭제").strong())
-                                .min_size(egui::vec2(96.0, 32.0)),
+                            egui::Button::new(
+                                RichText::new(tr(
+                                    lang,
+                                    "기록 + .ffen 완전 삭제",
+                                    "Record + Delete .ffen",
+                                    "記録 + .ffenを完全削除",
+                                ))
+                                .strong()
+                                .color(Color32::from_rgb(254, 226, 226)),
+                            )
+                            .fill(Color32::from_rgb(153, 27, 27))
+                            .min_size(egui::vec2(146.0, 32.0)),
                         )
-                        .on_hover_text("Keystore 기록만 지우고 .ffen 파일은 디스크에 남깁니다.")
                         .clicked()
                     {
-                        action = Some(VaultDeleteAction::RecordOnly);
+                        action = Some(VaultDeleteAction::WithFile(OriginalDeleteMode::Permanent));
                     }
-
-                    if pending.file_exists {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("기록 + .ffen 휴지통")
-                                        .strong()
-                                        .color(Color32::from_rgb(10, 20, 24)),
-                                )
-                                .fill(Color32::from_rgb(45, 212, 191))
-                                .min_size(egui::vec2(138.0, 32.0)),
-                            )
-                            .clicked()
-                        {
-                            action = Some(VaultDeleteAction::WithFile(OriginalDeleteMode::Trash));
-                        }
-
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("기록 + .ffen 완전 삭제")
-                                        .strong()
-                                        .color(Color32::from_rgb(254, 226, 226)),
-                                )
-                                .fill(Color32::from_rgb(153, 27, 27))
-                                .min_size(egui::vec2(146.0, 32.0)),
-                            )
-                            .clicked()
-                        {
-                            action =
-                                Some(VaultDeleteAction::WithFile(OriginalDeleteMode::Permanent));
-                        }
-                    }
-                });
+                }
             });
+        });
 
         if let Some(act) = action {
             self.pending_vault_delete = None;
@@ -2369,6 +3238,7 @@ impl FfenApp {
         if self.vault_preview.is_none() {
             return;
         }
+        let lang = self.language;
 
         render_modal_backdrop(ctx, "vault_preview_modal_backdrop");
 
@@ -2386,7 +3256,12 @@ impl FfenApp {
                 .map(|e| e.plaintext_size)
                 .sum();
 
-            egui::Window::new(format!("볼트 미리보기 — {}", preview.inspection.root_name))
+            let title = format!(
+                "{} — {}",
+                tr(lang, "볼트 미리보기", "Vault Preview", "ボルトプレビュー"),
+                preview.inspection.root_name
+            );
+            egui::Window::new(title)
                 .id(egui::Id::new("vault_preview_modal_window"))
                 .order(egui::Order::Foreground)
                 .collapsible(false)
@@ -2396,21 +3271,43 @@ impl FfenApp {
                 .max_width(580.0)
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
+                        let layers_badge = match lang {
+                            Language::Korean => format!("{}중 암호화", preview.inspection.layer_count),
+                            Language::English => {
+                                format!("{}-Layer Encryption", preview.inspection.layer_count)
+                            }
+                            Language::Japanese => format!("{}層暗号化", preview.inspection.layer_count),
+                        };
                         status_badge(
                             ui,
-                            &format!("{}중 암호화", preview.inspection.layer_count),
+                            &layers_badge,
                             Color32::from_rgb(19, 78, 74),
                             Color32::from_rgb(94, 234, 212),
                         );
-                        ui.label(
-                            RichText::new(format!(
+                        let summary_text = match lang {
+                            Language::Korean => format!(
                                 "총 {}개 파일 ({})  •  선택됨: {}개",
                                 total_entries,
                                 format_bytes(total_bytes),
                                 preview.selected.len()
-                            ))
-                            .size(12.5)
-                            .color(Color32::from_rgb(203, 213, 225)),
+                            ),
+                            Language::English => format!(
+                                "{} file(s) ({})  •  Selected: {}",
+                                total_entries,
+                                format_bytes(total_bytes),
+                                preview.selected.len()
+                            ),
+                            Language::Japanese => format!(
+                                "全{}ファイル ({})  •  選択中: {}件",
+                                total_entries,
+                                format_bytes(total_bytes),
+                                preview.selected.len()
+                            ),
+                        };
+                        ui.label(
+                            RichText::new(summary_text)
+                                .size(12.5)
+                                .color(Color32::from_rgb(203, 213, 225)),
                         );
                     });
 
@@ -2419,10 +3316,18 @@ impl FfenApp {
                     ui.horizontal(|ui| {
                         ui.add(
                             TextEdit::singleline(&mut preview.search)
-                                .hint_text("파일 경로 필터...")
+                                .hint_text(tr(
+                                    lang,
+                                    "파일 경로 필터...",
+                                    "Filter file paths...",
+                                    "ファイルパスで絞り込み...",
+                                ))
                                 .desired_width(260.0),
                         );
-                        if ui.small_button("전체 선택").clicked() {
+                        if ui
+                            .small_button(tr(lang, "전체 선택", "Select All", "すべて選択"))
+                            .clicked()
+                        {
                             preview.selected = preview
                                 .inspection
                                 .entries
@@ -2430,7 +3335,10 @@ impl FfenApp {
                                 .map(|e| e.rel_path.clone())
                                 .collect();
                         }
-                        if ui.small_button("선택 해제").clicked() {
+                        if ui
+                            .small_button(tr(lang, "선택 해제", "Clear", "選択解除"))
+                            .clicked()
+                        {
                             preview.selected.clear();
                         }
                     });
@@ -2499,7 +3407,15 @@ impl FfenApp {
 
                     ui.horizontal(|ui| {
                         if ui
-                            .add(egui::Button::new("닫기 (Esc)").min_size(egui::vec2(76.0, 32.0)))
+                            .add(
+                                egui::Button::new(tr(
+                                    lang,
+                                    "닫기 (Esc)",
+                                    "Close (Esc)",
+                                    "閉じる (Esc)",
+                                ))
+                                .min_size(egui::vec2(76.0, 32.0)),
+                            )
                             .clicked()
                         {
                             close_modal = true;
@@ -2507,15 +3423,24 @@ impl FfenApp {
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let selected_count = preview.selected.len();
+                            let decrypt_sel_label = match lang {
+                                Language::Korean => {
+                                    format!("선택 항목 복호화 ({selected_count}개)")
+                                }
+                                Language::English => {
+                                    format!("Decrypt Selected ({selected_count})")
+                                }
+                                Language::Japanese => {
+                                    format!("選択項目を復号 ({selected_count}件)")
+                                }
+                            };
                             if ui
                                 .add_enabled(
                                     !busy && selected_count > 0,
                                     egui::Button::new(
-                                        RichText::new(format!(
-                                            "선택 항목 복호화 ({selected_count}개)"
-                                        ))
-                                        .strong()
-                                        .color(Color32::from_rgb(10, 20, 24)),
+                                        RichText::new(decrypt_sel_label)
+                                            .strong()
+                                            .color(Color32::from_rgb(10, 20, 24)),
                                     )
                                     .fill(Color32::from_rgb(45, 212, 191))
                                     .min_size(egui::vec2(160.0, 32.0)),
@@ -2539,8 +3464,16 @@ impl FfenApp {
                             if ui
                                 .add_enabled(
                                     !busy,
-                                    egui::Button::new(RichText::new("전체 복호화").strong())
-                                        .min_size(egui::vec2(96.0, 32.0)),
+                                    egui::Button::new(
+                                        RichText::new(tr(
+                                            lang,
+                                            "전체 복호화",
+                                            "Decrypt All",
+                                            "すべて復号",
+                                        ))
+                                        .strong(),
+                                    )
+                                    .min_size(egui::vec2(96.0, 32.0)),
                                 )
                                 .clicked()
                             {
@@ -2586,18 +3519,29 @@ impl eframe::App for FfenApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.push_log(
                 LogLevel::Info,
-                "창을 시스템 트레이로 최소화했습니다. 트레이 아이콘을 클릭해 다시 열 수 있습니다.",
+                tr(
+                    self.language,
+                    "창을 시스템 트레이로 최소화했습니다. 트레이 아이콘을 클릭해 다시 열 수 있습니다.",
+                    "Window minimized to system tray. Click the tray icon to restore it.",
+                    "ウィンドウをシステムトレイに最小化しました。トレイアイコンをクリックして再表示できます。",
+                ),
             );
         }
 
         if !self.unlocked {
-            if let Some(auth_action) = self.auth.show_auth_screen(
+            let (auth_action, lang_changed) = self.auth.show_auth_screen(
                 ctx,
                 self.keystore_exists,
                 &self.keystore_path,
                 self.busy,
                 &self.busy_label,
-            ) {
+                &mut self.language,
+            );
+            if lang_changed {
+                self.refresh_vault_subtitles();
+                self.save_config();
+            }
+            if let Some(auth_action) = auth_action {
                 match auth_action {
                     AuthAction::Initialize { master_password } => {
                         self.send_command(WorkerCommand::InitializeKeystore {
@@ -2638,7 +3582,7 @@ impl eframe::App for FfenApp {
 
         // One-time Recovery Key modal stays on top until acknowledged.
         if self.auth.is_recovery_modal_open() {
-            self.auth.show_recovery_key_modal(ctx);
+            self.auth.show_recovery_key_modal(ctx, self.language);
         } else if self.unlocked {
             if self.pending_original_delete.is_some() {
                 self.render_delete_original_modal(ctx);
@@ -2717,7 +3661,7 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn render_delete_target_list(ui: &mut egui::Ui, paths: &[PathBuf]) {
+fn render_delete_target_list(ui: &mut egui::Ui, paths: &[PathBuf], lang: Language) {
     Frame::new()
         .fill(Color32::from_rgb(14, 18, 26))
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 66)))
@@ -2742,13 +3686,13 @@ fn render_delete_target_list(ui: &mut egui::Ui, paths: &[PathBuf]) {
                         ui.horizontal(|ui| {
                             let (badge_text, bg, fg) = if is_dir {
                                 (
-                                    "폴더",
+                                    tr(lang, "폴더", "Folder", "フォルダ"),
                                     Color32::from_rgb(49, 46, 129),
                                     Color32::from_rgb(165, 180, 252),
                                 )
                             } else {
                                 (
-                                    "파일",
+                                    tr(lang, "파일", "File", "ファイル"),
                                     Color32::from_rgb(19, 78, 74),
                                     Color32::from_rgb(94, 234, 212),
                                 )
