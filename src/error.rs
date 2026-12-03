@@ -4,7 +4,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum FfenError {
     #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[source] std::io::Error),
 
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
@@ -59,3 +59,20 @@ pub enum FfenError {
 }
 
 pub type Result<T> = std::result::Result<T, FfenError>;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Operation cancelled")]
+pub(crate) struct OperationCancelled;
+
+impl From<std::io::Error> for FfenError {
+    fn from(error: std::io::Error) -> Self {
+        if error
+            .get_ref()
+            .is_some_and(|e| e.is::<OperationCancelled>())
+        {
+            Self::Cancelled
+        } else {
+            Self::Io(error)
+        }
+    }
+}

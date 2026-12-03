@@ -401,7 +401,7 @@ impl FfenApp {
     }
 
     fn next_auto_lock_repaint(&self) -> Option<Duration> {
-        if !self.unlocked || self.busy {
+        if !self.unlocked {
             return None;
         }
         let limit = self.auto_lock.duration()?;
@@ -490,12 +490,10 @@ impl FfenApp {
                         self.progress = None;
                         latest_progress = None;
                     }
-                    saw_activity = true;
                 }
                 WorkerEvent::Progress(p) => {
                     // Coalesce bursts of progress events: keep only the latest for this frame.
                     latest_progress = Some(p);
-                    saw_activity = true;
                 }
                 WorkerEvent::EncryptCompleted(res) => {
                     let del_note = if res.original_deleted {
@@ -686,7 +684,7 @@ impl FfenApp {
 
     fn check_auto_lock(&mut self, ctx: &egui::Context) {
         let had_input = ctx.input(|i| !i.events.is_empty() || !i.raw.dropped_files.is_empty());
-        if had_input || self.busy {
+        if had_input {
             self.last_activity = Instant::now();
             return;
         }

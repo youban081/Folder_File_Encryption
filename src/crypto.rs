@@ -5,6 +5,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce as AesNonce};
@@ -14,9 +15,121 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{FfenError, Result};
+
+pub(crate) struct CancellableReader<'a, R> {
+    inner: R,
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl<'a, R> CancellableReader<'a, R> {
+    pub(crate) fn new(inner: R, cancel: Option<&'a AtomicBool>) -> Self {
+        Self { inner, cancel }
+    }
+}
+
+impl<R: Read> Read for CancellableReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(io::Error::other(crate::error::OperationCancelled));
+        }
+        self.inner.read(buffer)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encrypt_stream_with_cancel<R: Read, W: Write, F: FnMut(u64)>(
+    reader: &mut R,
+    writer: &mut W,
+    key: &Key256,
+    cipher: CipherSuite,
+    layer: LayerKind,
+    id: Uuid,
+    chunk_size: u32,
+    progress: F,
+    cancel: Option<&AtomicBool>,
+) -> Result<EncryptStats> {
+    encrypt_stream(
+        &mut CancellableReader::new(reader, cancel),
+        writer,
+        key,
+        cipher,
+        layer,
+        id,
+        chunk_size,
+        progress,
+    )
+}
+
+pub(crate) fn decrypt_stream_with_cancel<R: Read, W: Write, F: FnMut(u64)>(
+    reader: &mut R,
+    writer: &mut W,
+    key: &Key256,
+    progress: F,
+    cancel: Option<&AtomicBool>,
+) -> Result<DecryptStats> {
+    decrypt_stream(
+        &mut CancellableReader::new(reader, cancel),
+        writer,
+        key,
+        progress,
+    )
+}
+
+pub(crate) fn verify_file_with_cancel(
+    path: &Path,
+    key: &Key256,
+    cancel: Option<&AtomicBool>,
+) -> Result<DecryptStats> {
+    let mut reader = CancellableReader::new(BufReader::new(File::open(path)?), cancel);
+    verify_stream(&mut reader, key)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encrypt_file_with_cancel(
+    src: &Path,
+    dst: &Path,
+    key: &Key256,
+    cipher: CipherSuite,
+    layer: LayerKind,
+    id: Uuid,
+    cancel: Option<&AtomicBool>,
+) -> Result<EncryptStats> {
+    let mut reader = CancellableReader::new(BufReader::new(File::open(src)?), cancel);
+    let mut writer = BufWriter::new(File::create(dst)?);
+    let stats = encrypt_stream(
+        &mut reader,
+        &mut writer,
+        key,
+        cipher,
+        layer,
+        id,
+        DEFAULT_CHUNK_SIZE,
+        |_| {},
+    )?;
+    writer.flush()?;
+    Ok(stats)
+}
+
+pub(crate) fn decrypt_file_with_cancel(
+    src: &Path,
+    dst: &Path,
+    key: &Key256,
+    cancel: Option<&AtomicBool>,
+) -> Result<DecryptStats> {
+    let mut reader = CancellableReader::new(BufReader::new(File::open(src)?), cancel);
+    let mut writer = BufWriter::new(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)?,
+    );
+    let stats = decrypt_stream(&mut reader, &mut writer, key, |_| {})?;
+    writer.flush()?;
+    Ok(stats)
+}
 
 /// Magic header bytes identifying a `.ffen` binary stream.
 pub const EVAULT_MAGIC: [u8; 4] = *b"FFEN";
@@ -358,9 +471,9 @@ pub fn encrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
     const PAYLOAD_OFFSET: usize = 16;
     const LEN_OFFSET: usize = PAYLOAD_OFFSET - 4;
     let frame_cap = PAYLOAD_OFFSET + chunk_cap + AEAD_TAG_LEN;
-    let mut cur_buf = vec![0u8; frame_cap];
+    let mut cur_buf = Zeroizing::new(vec![0u8; frame_cap]);
     // Lazily allocated only if the stream spans multiple chunks.
-    let mut next_buf: Vec<u8> = Vec::new();
+    let mut next_buf = Zeroizing::new(Vec::new());
 
     let mut cur_len = read_chunk(
         reader,
@@ -472,7 +585,7 @@ pub fn decrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
     debug_assert!(header_len + 9 <= aad_buf.len());
     aad_buf[..header_len].copy_from_slice(&header_raw[..header_len]);
 
-    let mut ct_buf = Vec::new();
+    let mut ct_buf = Zeroizing::new(Vec::new());
 
     loop {
         let ct_len = u32::from_le_bytes(next_len_bytes) as usize;
@@ -721,7 +834,7 @@ fn read_chunk<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize> {
             Ok(0) => break,
             Ok(n) => total += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(FfenError::Io(e)),
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(total)
@@ -734,7 +847,7 @@ fn read_exact_checked<R: Read>(reader: &mut R, buf: &mut [u8], label: &str) -> R
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Err(FfenError::InvalidFormat(
             format!("unexpected EOF while reading {label}"),
         )),
-        Err(e) => Err(FfenError::Io(e)),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -756,6 +869,51 @@ fn read_u32_or_eof<R: Read>(reader: &mut R) -> Result<Option<[u8; 4]>> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn cancellation_interrupts_multichunk_streams() {
+        for cipher in [CipherSuite::Aes256Gcm, CipherSuite::XChaCha20Poly1305] {
+            let key = Key256::generate();
+            let payload = vec![42u8; 8192];
+            let cancel = AtomicBool::new(false);
+            let mut encrypted = Vec::new();
+            let result = encrypt_stream_with_cancel(
+                &mut Cursor::new(&payload),
+                &mut encrypted,
+                &key,
+                cipher,
+                LayerKind::File,
+                Uuid::new_v4(),
+                1024,
+                |_| cancel.store(true, Ordering::SeqCst),
+                Some(&cancel),
+            );
+            assert!(matches!(result, Err(FfenError::Cancelled)));
+            encrypted.clear();
+            encrypt_stream(
+                &mut Cursor::new(&payload),
+                &mut encrypted,
+                &key,
+                cipher,
+                LayerKind::File,
+                Uuid::new_v4(),
+                1024,
+                |_| {},
+            )
+            .unwrap();
+            cancel.store(false, Ordering::SeqCst);
+            let mut plaintext = Vec::new();
+            let result = decrypt_stream_with_cancel(
+                &mut Cursor::new(&encrypted),
+                &mut plaintext,
+                &key,
+                |_| cancel.store(true, Ordering::SeqCst),
+                Some(&cancel),
+            );
+            assert!(matches!(result, Err(FfenError::Cancelled)));
+            assert!(plaintext.len() < payload.len());
+        }
+    }
 
     fn roundtrip_case(cipher: CipherSuite, layer: LayerKind, payload: &[u8], chunk_size: u32) {
         let key = Key256::generate();
