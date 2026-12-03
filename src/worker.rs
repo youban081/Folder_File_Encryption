@@ -60,7 +60,7 @@ pub enum LogLevel {
 }
 
 /// Commands sent from the UI/caller to the background worker thread.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum WorkerCommand {
     InitializeKeystore {
         path: PathBuf,
@@ -143,8 +143,140 @@ pub enum WorkerCommand {
     Shutdown,
 }
 
+impl std::fmt::Debug for WorkerCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InitializeKeystore { path, .. } => f
+                .debug_struct("InitializeKeystore")
+                .field("path", path)
+                .field("master_password", &"[REDACTED]")
+                .finish(),
+            Self::UnlockKeystore { path, .. } => f
+                .debug_struct("UnlockKeystore")
+                .field("path", path)
+                .field("master_password", &"[REDACTED]")
+                .finish(),
+            Self::RecoverKeystore { path, .. } => f
+                .debug_struct("RecoverKeystore")
+                .field("path", path)
+                .field("recovery_key", &"[REDACTED]")
+                .field("new_master_password", &"[REDACTED]")
+                .finish(),
+            Self::LockKeystore => f.write_str("LockKeystore"),
+            Self::EncryptPaths {
+                paths,
+                output_dir,
+                options,
+            } => f
+                .debug_struct("EncryptPaths")
+                .field("paths", paths)
+                .field("output_dir", output_dir)
+                .field("options", options)
+                .finish(),
+            Self::DeleteOriginalPaths { paths, mode } => f
+                .debug_struct("DeleteOriginalPaths")
+                .field("paths", paths)
+                .field("mode", mode)
+                .finish(),
+            Self::InspectVault { vault_path } => f
+                .debug_struct("InspectVault")
+                .field("vault_path", vault_path)
+                .finish(),
+            Self::DecryptVault {
+                vault_path,
+                output_dir,
+            } => f
+                .debug_struct("DecryptVault")
+                .field("vault_path", vault_path)
+                .field("output_dir", output_dir)
+                .finish(),
+            Self::DecryptVaultSelected {
+                vault_path,
+                output_dir,
+                selected_rel_paths,
+            } => f
+                .debug_struct("DecryptVaultSelected")
+                .field("vault_path", vault_path)
+                .field("output_dir", output_dir)
+                .field("selected_rel_paths", selected_rel_paths)
+                .finish(),
+            Self::RefreshVaults => f.write_str("RefreshVaults"),
+            Self::ChangeMasterPassword { .. } => f
+                .debug_struct("ChangeMasterPassword")
+                .field("current_password", &"[REDACTED]")
+                .field("new_password", &"[REDACTED]")
+                .finish(),
+            Self::RotateRecoveryKey { .. } => f
+                .debug_struct("RotateRecoveryKey")
+                .field("current_password", &"[REDACTED]")
+                .finish(),
+            Self::RelinkVault { vault_id, new_path } => f
+                .debug_struct("RelinkVault")
+                .field("vault_id", vault_id)
+                .field("new_path", new_path)
+                .finish(),
+            Self::DeleteVaultRecord { vault_id } => f
+                .debug_struct("DeleteVaultRecord")
+                .field("vault_id", vault_id)
+                .finish(),
+            Self::DeleteVaultWithFile {
+                vault_id,
+                vault_path,
+                delete_file_mode,
+            } => f
+                .debug_struct("DeleteVaultWithFile")
+                .field("vault_id", vault_id)
+                .field("vault_path", vault_path)
+                .field("delete_file_mode", delete_file_mode)
+                .finish(),
+            Self::ExportKeystoreBackup { dest_path } => f
+                .debug_struct("ExportKeystoreBackup")
+                .field("dest_path", dest_path)
+                .finish(),
+            Self::ImportKeystoreBackup {
+                src_path,
+                dest_path,
+            } => f
+                .debug_struct("ImportKeystoreBackup")
+                .field("src_path", src_path)
+                .field("dest_path", dest_path)
+                .finish(),
+            Self::SetAutoBackupDir { dir } => f
+                .debug_struct("SetAutoBackupDir")
+                .field("dir", dir)
+                .finish(),
+            Self::StartWatchFolder {
+                watch_dir,
+                output_dir,
+                delete_original,
+            } => f
+                .debug_struct("StartWatchFolder")
+                .field("watch_dir", watch_dir)
+                .field("output_dir", output_dir)
+                .field("delete_original", delete_original)
+                .finish(),
+            Self::StartWatchFolderWithOptions {
+                watch_dir,
+                output_dir,
+                delete_mode,
+                recursive,
+                encrypt_existing,
+            } => f
+                .debug_struct("StartWatchFolderWithOptions")
+                .field("watch_dir", watch_dir)
+                .field("output_dir", output_dir)
+                .field("delete_mode", delete_mode)
+                .field("recursive", recursive)
+                .field("encrypt_existing", encrypt_existing)
+                .finish(),
+            Self::StopWatchFolder => f.write_str("StopWatchFolder"),
+            Self::Shutdown => f.write_str("Shutdown"),
+        }
+    }
+}
+
 /// Events emitted from the background worker thread to the UI/caller.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum WorkerEvent {
     KeystoreInitialized {
         recovery_key: String,
@@ -187,6 +319,65 @@ pub enum WorkerEvent {
         message: String,
     },
     Error(String),
+}
+
+impl std::fmt::Debug for WorkerEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::KeystoreInitialized { vaults, .. } => f
+                .debug_struct("KeystoreInitialized")
+                .field("recovery_key", &"[REDACTED]")
+                .field("vaults", vaults)
+                .finish(),
+            Self::Unlocked { vaults } => {
+                f.debug_struct("Unlocked").field("vaults", vaults).finish()
+            }
+            Self::Locked => f.write_str("Locked"),
+            Self::PasswordChanged => f.write_str("PasswordChanged"),
+            Self::RecoveryKeyRotated { .. } => f
+                .debug_struct("RecoveryKeyRotated")
+                .field("recovery_key", &"[REDACTED]")
+                .finish(),
+            Self::KeystoreImported => f.write_str("KeystoreImported"),
+            Self::VaultList(vaults) => f.debug_tuple("VaultList").field(vaults).finish(),
+            Self::VaultInspected {
+                vault_path,
+                inspection,
+            } => f
+                .debug_struct("VaultInspected")
+                .field("vault_path", vault_path)
+                .field("inspection", inspection)
+                .finish(),
+            Self::Busy { active, label } => f
+                .debug_struct("Busy")
+                .field("active", active)
+                .field("label", label)
+                .finish(),
+            Self::Progress(p) => f.debug_tuple("Progress").field(p).finish(),
+            Self::EncryptCompleted(r) => f.debug_tuple("EncryptCompleted").field(r).finish(),
+            Self::PromptDeleteOriginals { paths } => f
+                .debug_struct("PromptDeleteOriginals")
+                .field("paths", paths)
+                .finish(),
+            Self::DecryptCompleted(r) => f.debug_tuple("DecryptCompleted").field(r).finish(),
+            Self::WatchStatus {
+                active,
+                watch_dir,
+                output_dir,
+            } => f
+                .debug_struct("WatchStatus")
+                .field("active", active)
+                .field("watch_dir", watch_dir)
+                .field("output_dir", output_dir)
+                .finish(),
+            Self::Log { level, message } => f
+                .debug_struct("Log")
+                .field("level", level)
+                .field("message", message)
+                .finish(),
+            Self::Error(msg) => f.debug_tuple("Error").field(msg).finish(),
+        }
+    }
 }
 
 /// Handle to the background worker thread.
@@ -765,9 +956,7 @@ impl WorkerState {
 
         match ks.list_vaults() {
             Ok(vaults) => self.emitter.emit(WorkerEvent::VaultList(vaults)),
-            Err(e) => self
-                .emitter
-                .error(format!("Failed to list vaults: {e}")),
+            Err(e) => self.emitter.error(format!("Failed to list vaults: {e}")),
         }
     }
 
@@ -816,8 +1005,7 @@ impl WorkerState {
                     .emit(WorkerEvent::RecoveryKeyRotated { recovery_key });
             }
             Err(e) => {
-                self.emitter
-                    .error(format!("복구 키 재발급 실패: {e}"));
+                self.emitter.error(format!("복구 키 재발급 실패: {e}"));
             }
         }
     }
@@ -1062,10 +1250,8 @@ impl WorkerState {
                     }
                 }
                 Err(FfenError::Cancelled) => {
-                    self.emitter.log(
-                        LogLevel::Warning,
-                        "작업이 사용자에 의해 취소되었습니다.",
-                    );
+                    self.emitter
+                        .log(LogLevel::Warning, "작업이 사용자에 의해 취소되었습니다.");
                     break;
                 }
                 Err(e) => {
@@ -1135,10 +1321,8 @@ impl WorkerState {
                     self.emitter.log(LogLevel::Success, msg);
                 }
                 Err(err) => {
-                    self.emitter.error(format!(
-                        "원본 삭제 실패 '{}': {err}",
-                        path.display()
-                    ));
+                    self.emitter
+                        .error(format!("원본 삭제 실패 '{}': {err}", path.display()));
                 }
             }
         }
@@ -1221,16 +1405,12 @@ impl WorkerState {
                 self.emitter.emit(WorkerEvent::DecryptCompleted(dec_res));
             }
             Err(FfenError::Cancelled) => {
-                self.emitter.log(
-                    LogLevel::Warning,
-                    "작업이 사용자에 의해 취소되었습니다.",
-                );
+                self.emitter
+                    .log(LogLevel::Warning, "작업이 사용자에 의해 취소되었습니다.");
             }
             Err(e) => {
-                self.emitter.error(format!(
-                    "선택 복호화 실패 '{}': {e}",
-                    vault_path.display()
-                ));
+                self.emitter
+                    .error(format!("선택 복호화 실패 '{}': {e}", vault_path.display()));
             }
         }
     }
@@ -1243,10 +1423,8 @@ impl WorkerState {
 
         self.cancel_flag.store(false, Ordering::SeqCst);
 
-        self.emitter.busy(
-            true,
-            format!("Decrypting: {}", display_name(&vault_path)),
-        );
+        self.emitter
+            .busy(true, format!("Decrypting: {}", display_name(&vault_path)));
 
         let progress_cb = self.emitter.progress_callback();
 
@@ -1273,16 +1451,12 @@ impl WorkerState {
                 self.emitter.emit(WorkerEvent::DecryptCompleted(dec_res));
             }
             Err(FfenError::Cancelled) => {
-                self.emitter.log(
-                    LogLevel::Warning,
-                    "작업이 사용자에 의해 취소되었습니다.",
-                );
+                self.emitter
+                    .log(LogLevel::Warning, "작업이 사용자에 의해 취소되었습니다.");
             }
             Err(e) => {
-                self.emitter.error(format!(
-                    "Failed to decrypt '{}': {e}",
-                    vault_path.display()
-                ));
+                self.emitter
+                    .error(format!("Failed to decrypt '{}': {e}", vault_path.display()));
             }
         }
     }
@@ -1367,7 +1541,11 @@ impl WorkerState {
                 .unwrap_or_else(Instant::now);
 
             if recursive {
-                for entry in walkdir::WalkDir::new(&watch_dir).min_depth(1).into_iter().flatten() {
+                for entry in walkdir::WalkDir::new(&watch_dir)
+                    .min_depth(1)
+                    .into_iter()
+                    .flatten()
+                {
                     let p = entry.path().to_path_buf();
                     if entry.file_type().is_file() && !should_ignore_watch_path(&p, &active) {
                         let snap = entry
@@ -1417,7 +1595,11 @@ impl WorkerState {
         self.watcher = Some(active);
         self.watch_rx = watch_rx;
 
-        let mode_note = if recursive { "하위 폴더 포함" } else { "최상위 폴더" };
+        let mode_note = if recursive {
+            "하위 폴더 포함"
+        } else {
+            "최상위 폴더"
+        };
         self.emitter.log(
             LogLevel::Info,
             format!(
@@ -1608,12 +1790,7 @@ impl WorkerState {
                                 drop_paths.push(path.clone());
                                 timeout_warnings.push(path.clone());
                             } else {
-                                defer_updates.push((
-                                    path.clone(),
-                                    Some(current_snapshot),
-                                    0,
-                                    true,
-                                ));
+                                defer_updates.push((path.clone(), Some(current_snapshot), 0, true));
                             }
                         }
                         None => {
@@ -1677,12 +1854,13 @@ impl WorkerState {
 
             self.emitter.log(
                 LogLevel::Info,
-                format!("Watch folder detected '{}'; encrypting...", display_name(&path)),
+                format!(
+                    "Watch folder detected '{}'; encrypting...",
+                    display_name(&path)
+                ),
             );
-            self.emitter.busy(
-                true,
-                format!("Auto-encrypting: {}", display_name(&path)),
-            );
+            self.emitter
+                .busy(true, format!("Auto-encrypting: {}", display_name(&path)));
 
             let progress_cb = self.emitter.progress_callback();
 
@@ -1703,7 +1881,9 @@ impl WorkerState {
 
             if let Some(active) = self.watcher.as_mut() {
                 pre_fingerprint.processed_at = Instant::now();
-                active.recently_processed.insert(path.clone(), pre_fingerprint);
+                active
+                    .recently_processed
+                    .insert(path.clone(), pre_fingerprint);
             }
 
             match result {
@@ -1956,11 +2136,7 @@ mod tests {
         }
     }
 
-    fn wait_for_event<F>(
-        handle: &WorkerHandle,
-        timeout: Duration,
-        mut predicate: F,
-    ) -> WorkerEvent
+    fn wait_for_event<F>(handle: &WorkerHandle, timeout: Duration, mut predicate: F) -> WorkerEvent
     where
         F: FnMut(&WorkerEvent) -> bool,
     {
@@ -2304,12 +2480,7 @@ mod tests {
         };
 
         let vault_id = enc_res.vault_id;
-        let moved_path = moved_dir.join(
-            enc_res
-                .vault_path
-                .file_name()
-                .expect("vault file name"),
-        );
+        let moved_path = moved_dir.join(enc_res.vault_path.file_name().expect("vault file name"));
         fs::rename(&enc_res.vault_path, &moved_path).expect("move vault file");
 
         // Mismatched UUID should emit Error
@@ -2356,15 +2527,20 @@ mod tests {
             other => panic!("Unexpected event: {other:?}"),
         };
         assert_eq!(vaults.len(), 1);
-        assert_eq!(vaults[0].vault_path.as_deref(), Some(expected_path.as_str()));
+        assert_eq!(
+            vaults[0].vault_path.as_deref(),
+            Some(expected_path.as_str())
+        );
 
         // Delete vault record should emit refreshed empty VaultList
         worker
             .send(WorkerCommand::DeleteVaultRecord { vault_id })
             .expect("send DeleteVaultRecord");
-        let after_delete = match wait_for_event(&worker, Duration::from_secs(5), |e| {
-            matches!(e, WorkerEvent::VaultList(list) if list.is_empty())
-        }) {
+        let after_delete = match wait_for_event(
+            &worker,
+            Duration::from_secs(5),
+            |e| matches!(e, WorkerEvent::VaultList(list) if list.is_empty()),
+        ) {
             WorkerEvent::VaultList(list) => list,
             other => panic!("Unexpected event: {other:?}"),
         };
@@ -2386,7 +2562,10 @@ mod tests {
         let tmp = TempDirGuard::new("backup");
         let db_path = tmp.path().join("keystore.ffen.db");
         let backup_path = tmp.path().join("keystore_backup.ffen.db");
-        let imported_path = tmp.path().join("restored").join("keystore_imported.ffen.db");
+        let imported_path = tmp
+            .path()
+            .join("restored")
+            .join("keystore_imported.ffen.db");
         let src_file = tmp.path().join("note.txt");
         let vaults_dir = tmp.path().join("vaults");
         fs::write(&src_file, b"backup test payload").expect("write source file");
@@ -2645,8 +2824,14 @@ mod tests {
         };
 
         assert_eq!(prompted_paths, vec![src_file.clone(), src_dir.clone()]);
-        assert!(src_file.exists(), "original file should still exist before user confirms");
-        assert!(src_dir.exists(), "original dir should still exist before user confirms");
+        assert!(
+            src_file.exists(),
+            "original file should still exist before user confirms"
+        );
+        assert!(
+            src_dir.exists(),
+            "original dir should still exist before user confirms"
+        );
 
         worker
             .send(WorkerCommand::DeleteOriginalPaths {
@@ -2659,8 +2844,14 @@ mod tests {
             matches!(e, WorkerEvent::Busy { active: false, .. })
         });
 
-        assert!(!src_file.exists(), "original file should be permanently deleted");
-        assert!(!src_dir.exists(), "original dir should be permanently deleted");
+        assert!(
+            !src_file.exists(),
+            "original file should be permanently deleted"
+        );
+        assert!(
+            !src_dir.exists(),
+            "original dir should be permanently deleted"
+        );
 
         worker.shutdown();
     }
@@ -2731,7 +2922,10 @@ mod tests {
             !saw_prompt,
             "should not emit PromptDeleteOriginals when delete_original is already true"
         );
-        assert!(!src_file.exists(), "original should have been deleted by pipeline");
+        assert!(
+            !src_file.exists(),
+            "original should have been deleted by pipeline"
+        );
 
         worker.shutdown();
     }
@@ -2802,7 +2996,10 @@ mod tests {
             _ => unreachable!(),
         };
         assert!(enc_res.vault_path.is_file());
-        assert!(!existing_file.exists(), "existing file should be wiped after watch encrypt");
+        assert!(
+            !existing_file.exists(),
+            "existing file should be wiped after watch encrypt"
+        );
 
         worker
             .send(WorkerCommand::StopWatchFolder)
@@ -2817,9 +3014,11 @@ mod tests {
             })
             .expect("send DeleteVaultWithFile");
 
-        wait_for_event(&worker, Duration::from_secs(10), |e| {
-            matches!(e, WorkerEvent::VaultList(v) if v.is_empty())
-        });
+        wait_for_event(
+            &worker,
+            Duration::from_secs(10),
+            |e| matches!(e, WorkerEvent::VaultList(v) if v.is_empty()),
+        );
         // Give the file deletion right after VaultList a moment to complete (same worker turn,
         // so sending RefreshVaults acts as a barrier).
         worker
@@ -2898,5 +3097,57 @@ mod tests {
         }
 
         worker.shutdown();
+    }
+
+    #[test]
+    fn debug_output_redacts_worker_secrets() {
+        let s_pw = "SENTINEL_MASTER_PW_9911";
+        let s_rk = "SENTINEL_RECOVERY_KEY_8822";
+        let s_new = "SENTINEL_NEW_PW_7733";
+
+        let cmds = [
+            WorkerCommand::InitializeKeystore {
+                path: PathBuf::from("ks.db"),
+                master_password: s_pw.to_string(),
+            },
+            WorkerCommand::UnlockKeystore {
+                path: PathBuf::from("ks.db"),
+                master_password: s_pw.to_string(),
+            },
+            WorkerCommand::RecoverKeystore {
+                path: PathBuf::from("ks.db"),
+                recovery_key: s_rk.to_string(),
+                new_master_password: s_new.to_string(),
+            },
+            WorkerCommand::ChangeMasterPassword {
+                current_password: s_pw.to_string(),
+                new_password: s_new.to_string(),
+            },
+            WorkerCommand::RotateRecoveryKey {
+                current_password: s_pw.to_string(),
+            },
+        ];
+        for cmd in &cmds {
+            let dbg = format!("{cmd:?}");
+            assert!(!dbg.contains(s_pw), "command Debug leaked master password");
+            assert!(!dbg.contains(s_rk), "command Debug leaked recovery key");
+            assert!(!dbg.contains(s_new), "command Debug leaked new password");
+            assert!(dbg.contains("[REDACTED]"));
+        }
+
+        let evts = [
+            WorkerEvent::KeystoreInitialized {
+                recovery_key: s_rk.to_string(),
+                vaults: Vec::new(),
+            },
+            WorkerEvent::RecoveryKeyRotated {
+                recovery_key: s_rk.to_string(),
+            },
+        ];
+        for evt in &evts {
+            let dbg = format!("{evt:?}");
+            assert!(!dbg.contains(s_rk), "event Debug leaked recovery key");
+            assert!(dbg.contains("[REDACTED]"));
+        }
     }
 }

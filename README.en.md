@@ -136,9 +136,11 @@ cargo test --all-targets
 
 ## Security Notes & Troubleshooting
 
-- **Always Back Up Your Keystore & Recovery Key**: `.ffen` files cannot be decrypted if `keystore.ffen.db` is lost. Export periodic backups or configure an **Auto-Backup Folder** in **Settings / Security**.
-- **Secure Wipe Note**: Secure wipe overwrites files with random data and zeros before unlinking, but SSD wear-leveling may retain physical blocks outside OS control.
-- **Originals Preserved on Verification Failure**: If AEAD authentication or SHA-256 verification fails after encryption, originals are never deleted.
+- **Always Back Up Your Keystore & Recovery Key (Cross-Machine Recovery)**: `.ffen` files cannot be decrypted if `keystore.ffen.db` is lost. Recovering on another machine requires your **`keystore.ffen.db` backup**, your **master password or 256-bit Recovery Key**, and the **`.ffen` vault files**. Export periodic backups or configure an **Auto-Backup Folder** in **Settings / Security**.
+- **Password Change & Recovery Key Rotation Limits**: Rotating your password or recovery key invalidates the old credential only in the **latest `keystore.ffen.db`** — it cannot retroactively revoke credentials stored inside previously exported backups. If a data key itself is compromised, re-encrypt the affected data under fresh keys.
+- **Secure Wipe Note**: Secure wipe overwrites files (1 random pass + 1 zero pass + `sync_all`) and never silently falls back to plain deletion on overwrite failure. However, SSD wear-leveling/TRIM, journaling/CoW filesystems, OS snapshots, and backups mean physical erasure cannot be guaranteed.
+- **Integrity Verification & Change Detection**: Originals are deleted only after AEAD + SHA-256 verification, durable Keystore persistence, atomic vault publishing, and a pre-delete snapshot check confirming the source did not change during encryption.
+- **Security Policy & Format Spec**: See [SECURITY.md](SECURITY.md) for the threat model and vulnerability disclosure policy, and [docs/FORMAT.md](docs/FORMAT.md) for the `.ffen` and Keystore format specification. (No independent third-party security audit has been completed.)
 - **Windows Defender "Controlled Folder Access"**:
   - If Controlled Folder Access (Ransomware Protection) is enabled, writing to protected folders (`Documents`, `Desktop`, `Pictures`) may be blocked.
   - Use a regular directory such as the default `C:\Users\<username>\ffen_vaults`, or allow `ffen.exe` in **Windows Security → Virus & threat protection → Ransomware protection → Allow an app through Controlled folder access**.

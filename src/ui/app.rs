@@ -293,7 +293,9 @@ impl FfenApp {
                 let msg = match app.language {
                     Language::Korean => format!("시스템 트레이 초기화 건너뜀: {err}"),
                     Language::English => format!("Skipped system tray initialization: {err}"),
-                    Language::Japanese => format!("システムトレイの初期化をスキップしました: {err}"),
+                    Language::Japanese => {
+                        format!("システムトレイの初期化をスキップしました: {err}")
+                    }
                 };
                 app.push_log(LogLevel::Warning, msg);
             }
@@ -381,7 +383,8 @@ impl FfenApp {
         let query = self.vault_search.trim().to_lowercase();
         self.filtered_vault_indices.clear();
         if query.is_empty() {
-            self.filtered_vault_indices.extend(0..self.vault_cache.len());
+            self.filtered_vault_indices
+                .extend(0..self.vault_cache.len());
             return;
         }
         for (i, entry) in self.vault_cache.iter().enumerate() {
@@ -841,9 +844,14 @@ impl FfenApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(tr(lang, "지금 잠금", "Lock Now", "今すぐロック"))
-                                        .strong()
-                                        .color(Color32::from_rgb(254, 226, 226)),
+                                    RichText::new(tr(
+                                        lang,
+                                        "지금 잠금",
+                                        "Lock Now",
+                                        "今すぐロック",
+                                    ))
+                                    .strong()
+                                    .color(Color32::from_rgb(254, 226, 226)),
                                 )
                                 .fill(Color32::from_rgb(127, 29, 29)),
                             )
@@ -855,8 +863,7 @@ impl FfenApp {
                         ui.add_space(8.0);
 
                         let mut auto_lock_changed = false;
-                        let auto_lock_prefix =
-                            tr(lang, "자동 잠금", "Auto-lock", "自動ロック");
+                        let auto_lock_prefix = tr(lang, "자동 잠금", "Auto-lock", "自動ロック");
                         egui::ComboBox::from_id_salt("auto_lock_selector")
                             .selected_text(format!(
                                 "{}: {}",
@@ -1023,12 +1030,7 @@ impl FfenApp {
                                             .size(11.5)
                                             .color(Color32::from_rgb(100, 116, 139)),
                                     );
-                                    ui.label(
-                                        RichText::new(tag)
-                                            .size(11.5)
-                                            .strong()
-                                            .color(color),
-                                    );
+                                    ui.label(RichText::new(tag).size(11.5).strong().color(color));
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(&entry.message).size(12.0).color(color),
@@ -1107,12 +1109,7 @@ impl FfenApp {
         });
     }
 
-    fn render_drop_zone(
-        &self,
-        ui: &mut egui::Ui,
-        is_hovering: bool,
-        hovered_files: &[PathBuf],
-    ) {
+    fn render_drop_zone(&self, ui: &mut egui::Ui, is_hovering: bool, hovered_files: &[PathBuf]) {
         let lang = self.language;
         let (fill, stroke_color) = if is_hovering {
             (
@@ -1120,10 +1117,7 @@ impl FfenApp {
                 Color32::from_rgb(45, 212, 191),
             )
         } else {
-            (
-                Color32::from_rgb(20, 25, 35),
-                Color32::from_rgb(55, 68, 92),
-            )
+            (Color32::from_rgb(20, 25, 35), Color32::from_rgb(55, 68, 92))
         };
 
         Frame::new()
@@ -1212,7 +1206,8 @@ impl FfenApp {
             // Output directory row
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(tr(lang, "출력 폴더:", "Output Folder:", "出力フォルダ:")).strong(),
+                    RichText::new(tr(lang, "출력 폴더:", "Output Folder:", "出力フォルダ:"))
+                        .strong(),
                 );
                 ui.label(
                     RichText::new(self.output_dir.display().to_string())
@@ -1320,9 +1315,9 @@ impl FfenApp {
                         ui.label(
                             RichText::new(tr(
                                 lang,
-                                "주의: 덮어쓰기 후 영구 삭제됩니다 (SSD는 웨어 레벨링 특성상 완전 소거가 보장되지 않을 수 있음)",
-                                "Warning: Overwrites then permanently deletes (SSD wear-leveling may not guarantee complete erasure)",
-                                "注意: 上書き後に完全削除されます（SSDはウェアレベリングの特性上、完全消去が保証されない場合があります）",
+                                "주의: 덮어쓰기 후 영구 삭제됩니다 (SSD·TRIM·저널링·스냅샷·CoW·백업 환경에서는 물리적 완전 소거가 보장되지 않습니다)",
+                                "Warning: Overwrites then permanently deletes (SSD/TRIM, journaling, snapshots, CoW, and backups mean complete physical erasure cannot be guaranteed)",
+                                "注意: 上書き後に完全削除されます（SSD・TRIM・ジャーナリング・スナップショット・CoW・バックアップ環境では物理的な完全消去は保証されません）",
                             ))
                             .size(11.5)
                             .color(Color32::from_rgb(248, 113, 113)),
@@ -1449,7 +1444,8 @@ impl FfenApp {
                         } else {
                             0.0
                         };
-                        let text = format!("[{}] {} ({}/{})", p.stage, p.message, p.current, p.total);
+                        let text =
+                            format!("[{}] {} ({}/{})", p.stage, p.message, p.current, p.total);
                         (frac, text)
                     }
                     None => (
@@ -1517,7 +1513,12 @@ impl FfenApp {
                 if self.watch_active {
                     status_badge(
                         ui,
-                        tr(lang, "실시간 감시 중", "Watching Live", "リアルタイム監視中"),
+                        tr(
+                            lang,
+                            "실시간 감시 중",
+                            "Watching Live",
+                            "リアルタイム監視中",
+                        ),
                         Color32::from_rgb(16, 56, 74),
                         Color32::from_rgb(56, 189, 248),
                     );
@@ -2236,7 +2237,9 @@ impl FfenApp {
                             format!("새 비밀번호는 최소 {MIN_PASSWORD_LEN}자 이상이어야 합니다.")
                         }
                         Language::English => {
-                            format!("New password must be at least {MIN_PASSWORD_LEN} characters long.")
+                            format!(
+                                "New password must be at least {MIN_PASSWORD_LEN} characters long."
+                            )
                         }
                         Language::Japanese => {
                             format!("新しいパスワードは{MIN_PASSWORD_LEN}文字以上である必要があります。")
@@ -2638,14 +2641,9 @@ impl FfenApp {
                                 ui.add_enabled(
                                     false,
                                     egui::Button::new(
-                                        RichText::new(tr(
-                                            lang,
-                                            "선택됨",
-                                            "Selected",
-                                            "選択中",
-                                        ))
-                                        .strong()
-                                        .color(Color32::from_rgb(94, 234, 212)),
+                                        RichText::new(tr(lang, "선택됨", "Selected", "選択中"))
+                                            .strong()
+                                            .color(Color32::from_rgb(94, 234, 212)),
                                     )
                                     .min_size(egui::vec2(84.0, 30.0)),
                                 );
@@ -2697,8 +2695,7 @@ impl FfenApp {
             .fixed_pos(screen_rect.min)
             .interactable(true)
             .show(ctx, |ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+                let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
                 ui.painter()
                     .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
             });
@@ -3288,11 +3285,15 @@ impl FfenApp {
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let layers_badge = match lang {
-                            Language::Korean => format!("{}중 암호화", preview.inspection.layer_count),
+                            Language::Korean => {
+                                format!("{}중 암호화", preview.inspection.layer_count)
+                            }
                             Language::English => {
                                 format!("{}-Layer Encryption", preview.inspection.layer_count)
                             }
-                            Language::Japanese => format!("{}層暗号化", preview.inspection.layer_count),
+                            Language::Japanese => {
+                                format!("{}層暗号化", preview.inspection.layer_count)
+                            }
                         };
                         status_badge(
                             ui,
@@ -3380,7 +3381,8 @@ impl FfenApp {
                                         {
                                             continue;
                                         }
-                                        let mut checked = preview.selected.contains(&entry.rel_path);
+                                        let mut checked =
+                                            preview.selected.contains(&entry.rel_path);
                                         ui.horizontal(|ui| {
                                             if ui.checkbox(&mut checked, "").changed() {
                                                 if checked {

@@ -33,6 +33,9 @@ pub const MAX_CHUNK_SIZE: u32 = 64 * 1024 * 1024;
 /// AEAD authentication tag length in bytes (16 bytes for both AES-256-GCM and XChaCha20-Poly1305).
 pub const AEAD_TAG_LEN: usize = 16;
 
+/// Maximum chunk count permitted per AES-256-GCM stream to stay safely within NIST SP 800-38D limits.
+pub const MAX_CHUNKS_AES_GCM: u64 = u32::MAX as u64;
+
 /// Buffer capacity (1 MiB) used for buffered file I/O helpers.
 const IO_BUF_CAPACITY: usize = 1024 * 1024;
 
@@ -236,7 +239,9 @@ impl EvaultHeader {
     }
 
     /// Reads an `EvaultHeader` and returns the parsed header along with its exact wire bytes on the stack.
-    fn read_from_with_bytes<R: Read>(reader: &mut R) -> Result<(Self, [u8; MAX_HEADER_LEN], usize)> {
+    fn read_from_with_bytes<R: Read>(
+        reader: &mut R,
+    ) -> Result<(Self, [u8; MAX_HEADER_LEN], usize)> {
         // Fixed prefix: 4 (magic) + 1 (ver) + 1 (cipher) + 1 (layer) + 4 (chunk) + 16 (uuid) + 1 (nonce_len) = 28 bytes
         let mut raw = [0u8; MAX_HEADER_LEN];
         read_exact_checked(reader, &mut raw[..28], ".ffen header")?;
@@ -357,7 +362,10 @@ pub fn encrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
     // Lazily allocated only if the stream spans multiple chunks.
     let mut next_buf: Vec<u8> = Vec::new();
 
-    let mut cur_len = read_chunk(reader, &mut cur_buf[PAYLOAD_OFFSET..PAYLOAD_OFFSET + chunk_cap])?;
+    let mut cur_len = read_chunk(
+        reader,
+        &mut cur_buf[PAYLOAD_OFFSET..PAYLOAD_OFFSET + chunk_cap],
+    )?;
     let mut chunk_index: u64 = 0;
 
     loop {
@@ -392,8 +400,9 @@ pub fn encrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
         let tag = aead.encrypt_in_place_detached(&nonce_buf[..nonce_len], aad, pt_slice)?;
 
         let ct_len_usize = cur_len + AEAD_TAG_LEN;
-        let ct_len = u32::try_from(ct_len_usize)
-            .map_err(|_| FfenError::Crypto("ciphertext chunk length exceeds u32::MAX".to_string()))?;
+        let ct_len = u32::try_from(ct_len_usize).map_err(|_| {
+            FfenError::Crypto("ciphertext chunk length exceeds u32::MAX".to_string())
+        })?;
         cur_buf[LEN_OFFSET..PAYLOAD_OFFSET].copy_from_slice(&ct_len.to_le_bytes());
         cur_buf[PAYLOAD_OFFSET + cur_len..PAYLOAD_OFFSET + ct_len_usize].copy_from_slice(&tag);
         out.write_all(&cur_buf[LEN_OFFSET..PAYLOAD_OFFSET + ct_len_usize])?;
@@ -407,6 +416,11 @@ pub fn encrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
         chunk_index = chunk_index
             .checked_add(1)
             .ok_or_else(|| FfenError::Crypto("chunk index overflow".to_string()))?;
+        if cipher == CipherSuite::Aes256Gcm && chunk_index >= MAX_CHUNKS_AES_GCM {
+            return Err(FfenError::Crypto(
+                "AES-256-GCM stream chunk limit exceeded".to_string(),
+            ));
+        }
         std::mem::swap(&mut cur_buf, &mut next_buf);
         cur_len = next_len;
     }
@@ -504,6 +518,11 @@ pub fn decrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
                 chunk_index = chunk_index
                     .checked_add(1)
                     .ok_or_else(|| FfenError::InvalidFormat("chunk index overflow".to_string()))?;
+                if header.cipher == CipherSuite::Aes256Gcm && chunk_index >= MAX_CHUNKS_AES_GCM {
+                    return Err(FfenError::InvalidFormat(
+                        "AES-256-GCM stream chunk limit exceeded".to_string(),
+                    ));
+                }
             }
             None => break,
         }
@@ -771,12 +790,9 @@ mod tests {
 
         let mut decrypted = Vec::new();
         let mut dec_progress = Vec::new();
-        let dec_stats = decrypt_stream(
-            &mut Cursor::new(&encrypted),
-            &mut decrypted,
-            &key,
-            |n| dec_progress.push(n),
-        )
+        let dec_stats = decrypt_stream(&mut Cursor::new(&encrypted), &mut decrypted, &key, |n| {
+            dec_progress.push(n)
+        })
         .expect("decrypt_stream should succeed");
 
         assert_eq!(decrypted, payload);
@@ -785,8 +801,8 @@ mod tests {
         assert_eq!(dec_stats.plaintext_sha256, enc_stats.plaintext_sha256);
         assert_eq!(*dec_progress.last().unwrap(), payload.len() as u64);
 
-        let ver_stats =
-            verify_stream(&mut Cursor::new(&encrypted), &key).expect("verify_stream should succeed");
+        let ver_stats = verify_stream(&mut Cursor::new(&encrypted), &key)
+            .expect("verify_stream should succeed");
         assert_eq!(ver_stats.header, enc_stats.header);
         assert_eq!(ver_stats.plaintext_bytes, enc_stats.plaintext_bytes);
         assert_eq!(ver_stats.plaintext_sha256, enc_stats.plaintext_sha256);
@@ -1026,7 +1042,10 @@ mod tests {
     #[test]
     fn cipher_and_layer_conversions_and_key_debug() {
         assert_eq!(CipherSuite::Aes256Gcm.as_str(), "AES-256-GCM");
-        assert_eq!(CipherSuite::XChaCha20Poly1305.as_str(), "XChaCha20-Poly1305");
+        assert_eq!(
+            CipherSuite::XChaCha20Poly1305.as_str(),
+            "XChaCha20-Poly1305"
+        );
         assert_eq!(CipherSuite::from_u8(1).unwrap(), CipherSuite::Aes256Gcm);
         assert_eq!(
             CipherSuite::from_u8(2).unwrap(),
@@ -1042,5 +1061,132 @@ mod tests {
         let key = Key256::from_bytes([0x5Au8; 32]);
         assert_eq!(key.as_bytes(), &[0x5Au8; 32]);
         assert_eq!(format!("{key:?}"), "Key256([REDACTED])");
+    }
+
+    #[test]
+    fn tamper_chunk_delete_reorder_duplicate_cross_file_and_trailing_data() {
+        let key = Key256::generate();
+        let chunk_size: u32 = 1024;
+        let payload_a = vec![0x41u8; 3 * chunk_size as usize];
+        let payload_b = vec![0x42u8; 3 * chunk_size as usize];
+
+        let mut enc_a = Vec::new();
+        let stats_a = encrypt_stream(
+            &mut Cursor::new(&payload_a),
+            &mut enc_a,
+            &key,
+            CipherSuite::Aes256Gcm,
+            LayerKind::File,
+            Uuid::new_v4(),
+            chunk_size,
+            |_| {},
+        )
+        .expect("encrypt A");
+
+        let mut enc_b = Vec::new();
+        let _stats_b = encrypt_stream(
+            &mut Cursor::new(&payload_b),
+            &mut enc_b,
+            &key,
+            CipherSuite::Aes256Gcm,
+            LayerKind::File,
+            Uuid::new_v4(),
+            chunk_size,
+            |_| {},
+        )
+        .expect("encrypt B");
+
+        let header_len = stats_a.header.to_bytes().unwrap().len();
+        let frame_len = 4 + chunk_size as usize + AEAD_TAG_LEN;
+        assert_eq!(enc_a.len(), header_len + 3 * frame_len);
+
+        let header_a = &enc_a[..header_len];
+        let c0 = &enc_a[header_len..header_len + frame_len];
+        let c1 = &enc_a[header_len + frame_len..header_len + 2 * frame_len];
+        let c2 = &enc_a[header_len + 2 * frame_len..header_len + 3 * frame_len];
+        let b1 = &enc_b[header_len + frame_len..header_len + 2 * frame_len];
+
+        let verify_bytes = |bytes: &[u8]| verify_stream(&mut Cursor::new(bytes), &key);
+
+        // 1. Drop middle chunk
+        let mut drop_mid = Vec::new();
+        drop_mid.extend_from_slice(header_a);
+        drop_mid.extend_from_slice(c0);
+        drop_mid.extend_from_slice(c2);
+        assert!(matches!(
+            verify_bytes(&drop_mid),
+            Err(FfenError::AuthenticationFailed)
+        ));
+
+        // 2. Drop final chunk (truncates stream; c1 was encrypted with is_final=false)
+        let mut drop_last = Vec::new();
+        drop_last.extend_from_slice(header_a);
+        drop_last.extend_from_slice(c0);
+        drop_last.extend_from_slice(c1);
+        assert!(matches!(
+            verify_bytes(&drop_last),
+            Err(FfenError::AuthenticationFailed)
+        ));
+
+        // 3. Reorder chunks (swap c0 and c1)
+        let mut reordered = Vec::new();
+        reordered.extend_from_slice(header_a);
+        reordered.extend_from_slice(c1);
+        reordered.extend_from_slice(c0);
+        reordered.extend_from_slice(c2);
+        assert!(matches!(
+            verify_bytes(&reordered),
+            Err(FfenError::AuthenticationFailed)
+        ));
+
+        // 4. Duplicate chunk c0
+        let mut duplicated = Vec::new();
+        duplicated.extend_from_slice(header_a);
+        duplicated.extend_from_slice(c0);
+        duplicated.extend_from_slice(c0);
+        duplicated.extend_from_slice(c1);
+        duplicated.extend_from_slice(c2);
+        assert!(matches!(
+            verify_bytes(&duplicated),
+            Err(FfenError::AuthenticationFailed)
+        ));
+
+        // 5. Cross-file chunk injection (replace c1 with b1 encrypted under same key)
+        let mut cross_file = Vec::new();
+        cross_file.extend_from_slice(header_a);
+        cross_file.extend_from_slice(c0);
+        cross_file.extend_from_slice(b1);
+        cross_file.extend_from_slice(c2);
+        assert!(matches!(
+            verify_bytes(&cross_file),
+            Err(FfenError::AuthenticationFailed)
+        ));
+
+        // 6. Trailing bytes appended after final chunk
+        let mut trailing_short = enc_a.clone();
+        trailing_short.extend_from_slice(&[0xDE, 0xAD]);
+        assert!(verify_bytes(&trailing_short).is_err());
+
+        let mut trailing_frame = enc_a.clone();
+        trailing_frame.extend_from_slice(c2);
+        assert!(matches!(
+            verify_bytes(&trailing_frame),
+            Err(FfenError::AuthenticationFailed)
+        ));
+
+        // 7. Malformed chunk_size in header (0 and > MAX_CHUNK_SIZE)
+        let mut bad_zero = enc_a.clone();
+        bad_zero[7..11].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            verify_bytes(&bad_zero),
+            Err(FfenError::InvalidFormat(_))
+        ));
+
+        let mut bad_huge = enc_a.clone();
+        bad_huge[7..11].copy_from_slice(&(MAX_CHUNK_SIZE + 1).to_le_bytes());
+        assert!(matches!(
+            verify_bytes(&bad_huge),
+            Err(FfenError::InvalidFormat(_))
+        ));
     }
 }

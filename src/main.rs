@@ -31,7 +31,11 @@ fn main() -> eframe::Result {
             });
             let worker = WorkerHandle::spawn(Some(Arc::clone(&repaint_cb)));
 
-            Ok(Box::new(FfenApp::new(worker, loaded_font, Some(repaint_cb))))
+            Ok(Box::new(FfenApp::new(
+                worker,
+                loaded_font,
+                Some(repaint_cb),
+            )))
         }),
     )
 }

@@ -16,11 +16,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Check build
-        run: cargo check --all-targets
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
       - name: Run tests
-        run: cargo test --verbose
+        run: cargo test --locked --verbose
 
   test-linux:
     name: Build & Test (Linux)
@@ -41,8 +45,12 @@ jobs:
             libssl-dev \
             pkg-config
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Check build
-        run: cargo check --all-targets
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
       - name: Run tests
-        run: cargo test --verbose
+        run: cargo test --locked --verbose

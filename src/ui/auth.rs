@@ -20,7 +20,6 @@ const RECOVERY_CLIPBOARD_TTL: Duration = Duration::from_secs(30);
 static CLIPBOARD_CLEAR_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Actions emitted by the authentication UI back to `FfenApp`.
-#[derive(Debug)]
 pub enum AuthAction {
     Initialize {
         master_password: String,
@@ -35,6 +34,30 @@ pub enum AuthAction {
     ImportBackup {
         src_path: PathBuf,
     },
+}
+
+impl std::fmt::Debug for AuthAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Initialize { .. } => f
+                .debug_struct("Initialize")
+                .field("master_password", &"[REDACTED]")
+                .finish(),
+            Self::Unlock { .. } => f
+                .debug_struct("Unlock")
+                .field("master_password", &"[REDACTED]")
+                .finish(),
+            Self::Recover { .. } => f
+                .debug_struct("Recover")
+                .field("recovery_key", &"[REDACTED]")
+                .field("new_master_password", &"[REDACTED]")
+                .finish(),
+            Self::ImportBackup { src_path } => f
+                .debug_struct("ImportBackup")
+                .field("src_path", src_path)
+                .finish(),
+        }
+    }
 }
 
 /// Holds transient authentication form inputs and recovery-key modal state.
@@ -311,7 +334,12 @@ impl AuthState {
         );
         ui.add_space(14.0);
 
-        ui.label(tr(lang, "마스터 비밀번호", "Master Password", "マスターパスワード"));
+        ui.label(tr(
+            lang,
+            "마스터 비밀번호",
+            "Master Password",
+            "マスターパスワード",
+        ));
         ui.add_enabled(
             !busy,
             TextEdit::singleline(&mut self.password_input)
@@ -383,7 +411,9 @@ impl AuthState {
                         format!("Master password must be at least {MIN_PASSWORD_LEN} characters.")
                     }
                     Language::Japanese => {
-                        format!("マスターパスワードは{MIN_PASSWORD_LEN}文字以上で入力してください。")
+                        format!(
+                            "マスターパスワードは{MIN_PASSWORD_LEN}文字以上で入力してください。"
+                        )
                     }
                 });
             } else if self.password_input != self.confirm_input {
@@ -418,10 +448,15 @@ impl AuthState {
         let mut action = None;
 
         ui.label(
-            RichText::new(tr(lang, "볼트 잠금 해제", "Unlock Vault", "ボールトのロック解除"))
-                .size(18.0)
-                .strong()
-                .color(Color32::WHITE),
+            RichText::new(tr(
+                lang,
+                "볼트 잠금 해제",
+                "Unlock Vault",
+                "ボールトのロック解除",
+            ))
+            .size(18.0)
+            .strong()
+            .color(Color32::WHITE),
         );
         ui.add_space(4.0);
         ui.label(
@@ -436,7 +471,12 @@ impl AuthState {
         );
         ui.add_space(14.0);
 
-        ui.label(tr(lang, "마스터 비밀번호", "Master Password", "マスターパスワード"));
+        ui.label(tr(
+            lang,
+            "마스터 비밀번호",
+            "Master Password",
+            "マスターパスワード",
+        ));
         let pw_resp = ui.add_enabled(
             !busy,
             TextEdit::singleline(&mut self.password_input)
@@ -457,8 +497,7 @@ impl AuthState {
         );
 
         ui.add_space(12.0);
-        let enter_pressed =
-            pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let enter_pressed = pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
         let submit_clicked = ui
             .add_enabled(
@@ -903,7 +942,9 @@ impl AuthState {
 /// Copies the recovery key to the OS clipboard (excluding it from Windows Clipboard History
 /// and Cloud Sync where supported) and schedules automatic clearing after [`RECOVERY_CLIPBOARD_TTL`]
 /// if the clipboard still holds the same recovery key.
-fn copy_recovery_key_with_auto_clear(recovery_key: &str) -> std::result::Result<(), arboard::Error> {
+fn copy_recovery_key_with_auto_clear(
+    recovery_key: &str,
+) -> std::result::Result<(), arboard::Error> {
     let mut clipboard = arboard::Clipboard::new()?;
 
     #[cfg(windows)]
@@ -920,7 +961,9 @@ fn copy_recovery_key_with_auto_clear(recovery_key: &str) -> std::result::Result<
         clipboard.set_text(recovery_key.to_owned())?;
     }
 
-    let gen = CLIPBOARD_CLEAR_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let gen = CLIPBOARD_CLEAR_GEN
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
     let expected = Zeroizing::new(recovery_key.to_owned());
 
     let _ = thread::Builder::new()

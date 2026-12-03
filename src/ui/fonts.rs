@@ -32,15 +32,23 @@ fn load_cached_cjk_fonts() -> &'static CachedCjkFonts {
     static CACHE: OnceLock<CachedCjkFonts> = OnceLock::new();
     CACHE.get_or_init(|| {
         let korean = WINDOWS_FONT_CANDIDATES.iter().find_map(|candidate| {
-            fs::read(candidate)
-                .ok()
-                .map(|bytes| ((*candidate).to_string(), Arc::new(FontData::from_owned(bytes))))
+            fs::read(candidate).ok().map(|bytes| {
+                (
+                    (*candidate).to_string(),
+                    Arc::new(FontData::from_owned(bytes)),
+                )
+            })
         });
-        let japanese = WINDOWS_JAPANESE_FONT_CANDIDATES.iter().find_map(|candidate| {
-            fs::read(candidate)
-                .ok()
-                .map(|bytes| ((*candidate).to_string(), Arc::new(FontData::from_owned(bytes))))
-        });
+        let japanese = WINDOWS_JAPANESE_FONT_CANDIDATES
+            .iter()
+            .find_map(|candidate| {
+                fs::read(candidate).ok().map(|bytes| {
+                    (
+                        (*candidate).to_string(),
+                        Arc::new(FontData::from_owned(bytes)),
+                    )
+                })
+            });
         CachedCjkFonts { korean, japanese }
     })
 }

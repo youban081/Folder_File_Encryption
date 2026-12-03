@@ -2,7 +2,9 @@
 //! envelope key management, and recovery key backup.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -41,7 +43,7 @@ pub enum KeyEntryKind {
 }
 
 /// Metadata and key material for a single encrypted file, folder container, or outer wrapper.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct KeyRecord {
     pub id: Uuid,
     pub kind: KeyEntryKind,
@@ -56,6 +58,25 @@ pub struct KeyRecord {
     pub parent_id: Option<Uuid>,
     pub vault_path: Option<String>,
     pub children: Vec<Uuid>,
+}
+
+impl std::fmt::Debug for KeyRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyRecord")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("algorithm", &self.algorithm)
+            .field("original_name", &self.original_name)
+            .field("original_rel_path", &self.original_rel_path)
+            .field("key_hex", &"[REDACTED]")
+            .field("nonce_hex", &self.nonce_hex)
+            .field("plaintext_sha256", &self.plaintext_sha256)
+            .field("created_at", &self.created_at)
+            .field("parent_id", &self.parent_id)
+            .field("vault_path", &self.vault_path)
+            .field("children", &self.children)
+            .finish()
+    }
 }
 
 impl Drop for KeyRecord {
@@ -299,13 +320,15 @@ impl Keystore {
             &envelope.master_wrapped_dek_nonce_hex,
             "master_wrapped_dek_nonce",
         )?;
-        let master_ct = decode_hex_vec(
-            &envelope.master_wrapped_dek_ct_hex,
-            "master_wrapped_dek_ct",
-        )?;
+        let master_ct =
+            decode_hex_vec(&envelope.master_wrapped_dek_ct_hex, "master_wrapped_dek_ct")?;
 
         let db_key = unwrap_key(&master_kek, &master_nonce, &master_ct, AAD_MASTER_DEK)?;
-        let records = decrypt_payload(&db_key, &envelope.payload_nonce_hex, &envelope.payload_ct_hex)?;
+        let records = decrypt_payload(
+            &db_key,
+            &envelope.payload_nonce_hex,
+            &envelope.payload_ct_hex,
+        )?;
 
         let header = EnvelopeHeader {
             argon2_salt_hex: envelope.argon2_salt_hex,
@@ -360,15 +383,23 @@ impl Keystore {
             "recovery_wrapped_dek_ct",
         )?;
 
-        let db_key = unwrap_key(&recovery_kek, &recovery_nonce, &recovery_ct, AAD_RECOVERY_DEK)?;
-        let records = decrypt_payload(&db_key, &envelope.payload_nonce_hex, &envelope.payload_ct_hex)?;
+        let db_key = unwrap_key(
+            &recovery_kek,
+            &recovery_nonce,
+            &recovery_ct,
+            AAD_RECOVERY_DEK,
+        )?;
+        let records = decrypt_payload(
+            &db_key,
+            &envelope.payload_nonce_hex,
+            &envelope.payload_ct_hex,
+        )?;
 
         // Re-wrap DB_KEY under the new master password with a fresh salt and nonce.
         let new_master_salt = random_bytes::<SALT_LEN>();
         let new_master_kek =
             derive_kek(new_master_password.as_bytes(), &new_master_salt, kdf_params)?;
-        let (new_master_nonce, new_master_ct) =
-            wrap_key(&new_master_kek, &db_key, AAD_MASTER_DEK)?;
+        let (new_master_nonce, new_master_ct) = wrap_key(&new_master_kek, &db_key, AAD_MASTER_DEK)?;
 
         let header = EnvelopeHeader {
             argon2_salt_hex: hex::encode(new_master_salt),
@@ -740,7 +771,8 @@ impl Keystore {
         }
 
         for rec in self.records.values_mut() {
-            rec.children.retain(|child_id| !to_remove.contains(child_id));
+            rec.children
+                .retain(|child_id| !to_remove.contains(child_id));
         }
 
         self.save()?;
@@ -752,6 +784,14 @@ impl Keystore {
         self.ensure_unlocked()?;
         let envelope_bytes = self.build_envelope_bytes()?;
         atomic_write(dest, &envelope_bytes)
+    }
+
+    /// Validates that `src` is a well-formed `FFEN_KEYSTORE_V1` envelope (including magic,
+    /// Argon2id parameter bounds, and hex field lengths) without modifying any files.
+    pub fn verify_backup(src: &Path) -> Result<()> {
+        let raw_bytes = fs::read(src)?;
+        let _envelope = parse_envelope(&raw_bytes)?;
+        Ok(())
     }
 
     /// Validates that `src` is a well-formed `FFEN_KEYSTORE_V1` envelope and atomically
@@ -793,8 +833,8 @@ impl Keystore {
         let mut payload_nonce_hex_buf = [0u8; NONCE_LEN * 2];
         hex::encode_to_slice(payload_nonce, &mut payload_nonce_hex_buf)
             .map_err(|e| FfenError::Crypto(e.to_string()))?;
-        let payload_nonce_hex = std::str::from_utf8(&payload_nonce_hex_buf)
-            .expect("hex output is ASCII");
+        let payload_nonce_hex =
+            std::str::from_utf8(&payload_nonce_hex_buf).expect("hex output is ASCII");
         let payload_ct_hex = hex::encode(payload_ct);
 
         let envelope = KeystoreEnvelopeRef {
@@ -924,8 +964,7 @@ fn decrypt_payload(
     let nonce = decode_fixed_hex::<NONCE_LEN>(nonce_hex, "payload_nonce")?;
     let ct = decode_hex_vec(ct_hex, "payload_ct")?;
 
-    let cipher =
-        Aes256Gcm::new_from_slice(db_key).map_err(|e| FfenError::Crypto(e.to_string()))?;
+    let cipher = Aes256Gcm::new_from_slice(db_key).map_err(|e| FfenError::Crypto(e.to_string()))?;
     let plaintext = Zeroizing::new(
         cipher
             .decrypt(
@@ -943,9 +982,8 @@ fn decrypt_payload(
 }
 
 fn parse_envelope(bytes: &[u8]) -> Result<KeystoreEnvelope> {
-    let envelope: KeystoreEnvelope = serde_json::from_slice(bytes).map_err(|e| {
-        FfenError::InvalidFormat(format!("Failed to parse keystore envelope: {e}"))
-    })?;
+    let envelope: KeystoreEnvelope = serde_json::from_slice(bytes)
+        .map_err(|e| FfenError::InvalidFormat(format!("Failed to parse keystore envelope: {e}")))?;
 
     if envelope.magic != KEYSTORE_MAGIC {
         return Err(FfenError::InvalidFormat(format!(
@@ -960,6 +998,46 @@ fn parse_envelope(bytes: &[u8]) -> Result<KeystoreEnvelope> {
         p_cost: envelope.argon2_p_cost,
     };
     kdf_params.validate()?;
+
+    // Validate all envelope hex fields and structural lengths up front so corrupted or truncated
+    // backups are rejected before overwriting any destination file.
+    let _ = decode_fixed_hex::<SALT_LEN>(&envelope.argon2_salt_hex, "argon2_salt")?;
+    let _ = decode_fixed_hex::<NONCE_LEN>(
+        &envelope.master_wrapped_dek_nonce_hex,
+        "master_wrapped_dek_nonce",
+    )?;
+    let master_ct = decode_hex_vec(&envelope.master_wrapped_dek_ct_hex, "master_wrapped_dek_ct")?;
+    if master_ct.len() != KEY_LEN + 16 {
+        return Err(FfenError::InvalidFormat(format!(
+            "Invalid master_wrapped_dek_ct length: expected {} bytes, got {}",
+            KEY_LEN + 16,
+            master_ct.len()
+        )));
+    }
+    let _ = decode_fixed_hex::<SALT_LEN>(&envelope.recovery_salt_hex, "recovery_salt")?;
+    let _ = decode_fixed_hex::<NONCE_LEN>(
+        &envelope.recovery_wrapped_dek_nonce_hex,
+        "recovery_wrapped_dek_nonce",
+    )?;
+    let recovery_ct = decode_hex_vec(
+        &envelope.recovery_wrapped_dek_ct_hex,
+        "recovery_wrapped_dek_ct",
+    )?;
+    if recovery_ct.len() != KEY_LEN + 16 {
+        return Err(FfenError::InvalidFormat(format!(
+            "Invalid recovery_wrapped_dek_ct length: expected {} bytes, got {}",
+            KEY_LEN + 16,
+            recovery_ct.len()
+        )));
+    }
+    let _ = decode_fixed_hex::<NONCE_LEN>(&envelope.payload_nonce_hex, "payload_nonce")?;
+    let payload_ct = decode_hex_vec(&envelope.payload_ct_hex, "payload_ct")?;
+    if payload_ct.len() < 16 {
+        return Err(FfenError::InvalidFormat(format!(
+            "Invalid payload_ct length: expected at least 16 bytes, got {}",
+            payload_ct.len()
+        )));
+    }
 
     Ok(envelope)
 }
@@ -1014,16 +1092,14 @@ fn decode_fixed_hex<const N: usize>(s: &str, field: &str) -> Result<[u8; N]> {
             s.len()
         )));
     }
-    hex::decode_to_slice(s, &mut out).map_err(|e| {
-        FfenError::InvalidFormat(format!("Invalid hex in field '{field}': {e}"))
-    })?;
+    hex::decode_to_slice(s, &mut out)
+        .map_err(|e| FfenError::InvalidFormat(format!("Invalid hex in field '{field}': {e}")))?;
     Ok(out)
 }
 
 fn decode_hex_vec(s: &str, field: &str) -> Result<Vec<u8>> {
-    hex::decode(s).map_err(|e| {
-        FfenError::InvalidFormat(format!("Invalid hex in field '{field}': {e}"))
-    })
+    hex::decode(s)
+        .map_err(|e| FfenError::InvalidFormat(format!("Invalid hex in field '{field}': {e}")))
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
@@ -1046,7 +1122,14 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     };
 
     let write_res = (|| -> Result<()> {
-        let mut file = File::create(&tmp_path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(data)?;
         file.sync_all()?;
         Ok(())
@@ -1060,6 +1143,15 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(FfenError::Io(e));
+    }
+
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
     }
 
     Ok(())
@@ -1116,7 +1208,9 @@ mod tests {
         assert_eq!(parts.len(), 8);
         for part in parts {
             assert_eq!(part.len(), 8);
-            assert!(part.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+            assert!(part
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
         }
 
         drop(ks);
@@ -1217,7 +1311,10 @@ mod tests {
         assert_eq!(outer_rec.plaintext_sha256, "deadbeef");
 
         let file_rec = reloaded.get_record(file_id).unwrap();
-        assert_eq!(file_rec.original_rel_path.as_deref(), Some("docs/report.pdf"));
+        assert_eq!(
+            file_rec.original_rel_path.as_deref(),
+            Some("docs/report.pdf")
+        );
         assert_eq!(file_rec.parent_id, Some(folder_id));
 
         // Only top-level vaults (parent_id == None, OuterWrapper or Folder) are listed.
@@ -1473,20 +1570,26 @@ mod tests {
             .expect("file2");
         // Unrelated vault that must remain untouched.
         let (other_id, other_key) = ks
-            .generate_and_store_key(
-                KeyEntryKind::Folder,
-                "AES-256-GCM",
-                "keep_me",
-                None,
-                None,
-            )
+            .generate_and_store_key(KeyEntryKind::Folder, "AES-256-GCM", "keep_me", None, None)
             .expect("other");
 
-        ks.update_record(outer_id, String::new(), String::new(), None, vec![folder_id])
-            .expect("link outer -> folder");
+        ks.update_record(
+            outer_id,
+            String::new(),
+            String::new(),
+            None,
+            vec![folder_id],
+        )
+        .expect("link outer -> folder");
         // Only put file1 in folder.children; file2 is linked solely via parent_id.
-        ks.update_record(folder_id, String::new(), String::new(), None, vec![file1_id])
-            .expect("link folder -> file1");
+        ks.update_record(
+            folder_id,
+            String::new(),
+            String::new(),
+            None,
+            vec![file1_id],
+        )
+        .expect("link folder -> file1");
 
         assert_eq!(ks.record_count(), 5);
 
@@ -1501,10 +1604,22 @@ mod tests {
             .expect("delete vault record");
         assert_eq!(removed, 4);
         assert_eq!(ks.record_count(), 1);
-        assert!(matches!(ks.get_record(outer_id), Err(FfenError::KeyNotFound(_))));
-        assert!(matches!(ks.get_record(folder_id), Err(FfenError::KeyNotFound(_))));
-        assert!(matches!(ks.get_record(file1_id), Err(FfenError::KeyNotFound(_))));
-        assert!(matches!(ks.get_record(file2_id), Err(FfenError::KeyNotFound(_))));
+        assert!(matches!(
+            ks.get_record(outer_id),
+            Err(FfenError::KeyNotFound(_))
+        ));
+        assert!(matches!(
+            ks.get_record(folder_id),
+            Err(FfenError::KeyNotFound(_))
+        ));
+        assert!(matches!(
+            ks.get_record(file1_id),
+            Err(FfenError::KeyNotFound(_))
+        ));
+        assert!(matches!(
+            ks.get_record(file2_id),
+            Err(FfenError::KeyNotFound(_))
+        ));
         assert_eq!(*ks.get_key(other_id).unwrap(), *other_key);
         drop(ks);
 
@@ -1556,11 +1671,8 @@ mod tests {
         let mut envelope_json: serde_json::Value =
             serde_json::from_slice(&fs::read(&backup_path).unwrap()).unwrap();
         envelope_json["magic"] = serde_json::Value::String("WRONG_MAGIC".to_string());
-        fs::write(
-            &bad_magic_path,
-            serde_json::to_vec(&envelope_json).unwrap(),
-        )
-        .expect("write bad magic");
+        fs::write(&bad_magic_path, serde_json::to_vec(&envelope_json).unwrap())
+            .expect("write bad magic");
         let err = Keystore::import_backup(&bad_magic_path, &restored_path)
             .expect_err("wrong magic must be rejected");
         assert!(matches!(err, FfenError::InvalidFormat(_)));
@@ -1662,7 +1774,13 @@ mod tests {
 
         // Missing ID returns KeyNotFound.
         assert!(matches!(
-            ks.update_record_unsaved(Uuid::new_v4(), String::new(), String::new(), None, Vec::new()),
+            ks.update_record_unsaved(
+                Uuid::new_v4(),
+                String::new(),
+                String::new(),
+                None,
+                Vec::new()
+            ),
             Err(FfenError::KeyNotFound(_))
         ));
 
@@ -1709,9 +1827,8 @@ mod tests {
         let db_path = dir.db_path();
         let kdf = KdfParams::fast_for_test();
 
-        let (mut ks, old_rk) =
-            Keystore::initialize_with_params(&db_path, "master-pass-123", kdf)
-                .expect("init keystore");
+        let (mut ks, old_rk) = Keystore::initialize_with_params(&db_path, "master-pass-123", kdf)
+            .expect("init keystore");
 
         // Wrong password must fail without changing recovery key.
         assert!(matches!(
@@ -1744,12 +1861,36 @@ mod tests {
 
         // Direct initialization must reject weak or excessive parameters.
         let invalid_cases = [
-            KdfParams { m_cost: 4096, t_cost: 3, p_cost: 1 },
-            KdfParams { m_cost: 65_536, t_cost: 1, p_cost: 1 },
-            KdfParams { m_cost: 65_536, t_cost: 3, p_cost: 0 },
-            KdfParams { m_cost: MAX_ARGON2_M_COST + 1, t_cost: 3, p_cost: 1 },
-            KdfParams { m_cost: 65_536, t_cost: MAX_ARGON2_T_COST + 1, p_cost: 1 },
-            KdfParams { m_cost: 65_536, t_cost: 3, p_cost: MAX_ARGON2_P_COST + 1 },
+            KdfParams {
+                m_cost: 4096,
+                t_cost: 3,
+                p_cost: 1,
+            },
+            KdfParams {
+                m_cost: 65_536,
+                t_cost: 1,
+                p_cost: 1,
+            },
+            KdfParams {
+                m_cost: 65_536,
+                t_cost: 3,
+                p_cost: 0,
+            },
+            KdfParams {
+                m_cost: MAX_ARGON2_M_COST + 1,
+                t_cost: 3,
+                p_cost: 1,
+            },
+            KdfParams {
+                m_cost: 65_536,
+                t_cost: MAX_ARGON2_T_COST + 1,
+                p_cost: 1,
+            },
+            KdfParams {
+                m_cost: 65_536,
+                t_cost: 3,
+                p_cost: MAX_ARGON2_P_COST + 1,
+            },
         ];
         for bad in invalid_cases {
             assert!(
@@ -1766,17 +1907,23 @@ mod tests {
         }
 
         // Create a valid keystore, then tamper with its on-disk JSON Argon2 parameters.
-        let (ks, rk) =
-            Keystore::initialize_with_params(&db_path, "valid-pass-123", KdfParams::fast_for_test())
-                .expect("init valid keystore");
+        let (ks, rk) = Keystore::initialize_with_params(
+            &db_path,
+            "valid-pass-123",
+            KdfParams::fast_for_test(),
+        )
+        .expect("init valid keystore");
         drop(ks);
 
         let raw = fs::read_to_string(&db_path).expect("read envelope");
         let mut json: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
         json["argon2_m_cost"] = serde_json::json!(64);
         json["argon2_t_cost"] = serde_json::json!(1);
-        fs::write(&db_path, serde_json::to_vec_pretty(&json).expect("serialize"))
-            .expect("write tampered");
+        fs::write(
+            &db_path,
+            serde_json::to_vec_pretty(&json).expect("serialize"),
+        )
+        .expect("write tampered");
 
         assert!(matches!(
             Keystore::unlock(&db_path, "valid-pass-123"),
@@ -1786,5 +1933,63 @@ mod tests {
             Keystore::unlock_with_recovery_key(&db_path, &rk, "new-pass-456"),
             Err(FfenError::Kdf(_))
         ));
+    }
+
+    #[test]
+    fn debug_output_redacts_key_hex() {
+        let sentinel = "deadbeefcafebabe0123456789abcdefdeadbeefcafebabe0123456789abcdef";
+        let record = KeyRecord {
+            id: Uuid::new_v4(),
+            kind: KeyEntryKind::File,
+            algorithm: "AES-256-GCM".to_string(),
+            original_name: "secret.txt".to_string(),
+            original_rel_path: Some("secret.txt".to_string()),
+            key_hex: sentinel.to_string(),
+            nonce_hex: "00112233445566778899aabb".to_string(),
+            plaintext_sha256: "00".repeat(32),
+            created_at: Utc::now(),
+            parent_id: None,
+            vault_path: None,
+            children: Vec::new(),
+        };
+        let dbg = format!("{record:?}");
+        assert!(
+            !dbg.contains(sentinel),
+            "KeyRecord Debug output must never leak key_hex"
+        );
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn verify_backup_rejects_corrupted_hex_and_preserves_existing_dest() {
+        let dir = TempDirGuard::new("verify_backup");
+        let db_path = dir.db_path();
+        let bad_backup = dir.0.join("bad_backup.db");
+
+        let (ks, _) =
+            Keystore::initialize_with_params(&db_path, "orig-pass-123", KdfParams::fast_for_test())
+                .expect("init keystore");
+        drop(ks);
+
+        Keystore::verify_backup(&db_path).expect("valid keystore passes verify_backup");
+
+        let orig_bytes = fs::read(&db_path).expect("read original");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&orig_bytes).expect("parse original");
+        json["master_wrapped_dek_ct_hex"] = serde_json::json!("abcd"); // truncated ciphertext
+        fs::write(&bad_backup, serde_json::to_vec(&json).unwrap()).expect("write bad backup");
+
+        assert!(matches!(
+            Keystore::verify_backup(&bad_backup),
+            Err(FfenError::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            Keystore::import_backup(&bad_backup, &db_path),
+            Err(FfenError::InvalidFormat(_))
+        ));
+
+        // Existing valid keystore must remain untouched after failed import.
+        assert_eq!(fs::read(&db_path).unwrap(), orig_bytes);
+        assert!(Keystore::unlock(&db_path, "orig-pass-123").is_ok());
     }
 }

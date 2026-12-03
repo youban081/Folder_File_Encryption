@@ -70,7 +70,12 @@ pub fn render_manual_tab(
             "1. Overview & Nested Encryption",
             "1. 概要と多層入れ子暗号化構造",
         ),
-        tr(lang, "보안 아키텍처", "Security Architecture", "セキュリティ構造"),
+        tr(
+            lang,
+            "보안 아키텍처",
+            "Security Architecture",
+            "セキュリティ構造",
+        ),
         |ui| {
             ui.label(
                 RichText::new(tr(
@@ -179,7 +184,12 @@ pub fn render_manual_tab(
             "2. Master Password & Recovery Key",
             "2. マスターパスワードとリカバリーキー管理",
         ),
-        tr(lang, "KMS · 메모리 보안", "KMS · Memory Security", "KMS・メモリ保護"),
+        tr(
+            lang,
+            "KMS · 메모리 보안",
+            "KMS · Memory Security",
+            "KMS・メモリ保護",
+        ),
         |ui| {
             bullet(
                 ui,
@@ -225,7 +235,12 @@ pub fn render_manual_tab(
             "3. Encrypting Files/Folders & Original Deletion",
             "3. ファイル・フォルダ暗号化と元ファイル削除",
         ),
-        tr(lang, "암호화 워크플로", "Encryption Workflow", "暗号化ワークフロー"),
+        tr(
+            lang,
+            "암호화 워크플로",
+            "Encryption Workflow",
+            "暗号化ワークフロー",
+        ),
         |ui| {
             bullet(
                 ui,
@@ -239,7 +254,12 @@ pub fn render_manual_tab(
             );
             path_callout(
                 ui,
-                tr(lang, "현재 설정된 출력 폴더", "Current Output Folder", "現在の出力フォルダ"),
+                tr(
+                    lang,
+                    "현재 설정된 출력 폴더",
+                    "Current Output Folder",
+                    "現在の出力フォルダ",
+                ),
                 output_dir,
             );
             ui.add_space(6.0);
@@ -277,7 +297,12 @@ pub fn render_manual_tab(
             "4. Decryption, Preview & Vault Management",
             "4. 復号・プレビュー（部分復号）・ボールト管理",
         ),
-        tr(lang, "원본 복원 · 목록 관리", "Restore & Manage", "復元・一覧管理"),
+        tr(
+            lang,
+            "원본 복원 · 목록 관리",
+            "Restore & Manage",
+            "復元・一覧管理",
+        ),
         |ui| {
             bullet(
                 ui,
@@ -323,7 +348,12 @@ pub fn render_manual_tab(
             "5. Watch Folder Auto-Encryption",
             "5. 監視フォルダ (Watch Folder) 自動暗号化",
         ),
-        tr(lang, "실시간 자동화", "Real-Time Automation", "リアルタイム自動化"),
+        tr(
+            lang,
+            "실시간 자동화",
+            "Real-Time Automation",
+            "リアルタイム自動化",
+        ),
         |ui| {
             bullet(
                 ui,
@@ -349,7 +379,12 @@ pub fn render_manual_tab(
             "6. Settings, Auto-Backup & Troubleshooting",
             "6. 設定・自動バックアップ・トラブルシューティング",
         ),
-        tr(lang, "운영 및 보안", "Operations & Security", "運用とセキュリティ"),
+        tr(
+            lang,
+            "운영 및 보안",
+            "Operations & Security",
+            "運用とセキュリティ",
+        ),
         |ui| {
             bullet(
                 ui,
@@ -373,7 +408,12 @@ pub fn render_manual_tab(
             );
             path_callout(
                 ui,
-                tr(lang, "현재 Keystore 경로", "Current Keystore Path", "現在のKeystoreパス"),
+                tr(
+                    lang,
+                    "현재 Keystore 경로",
+                    "Current Keystore Path",
+                    "現在のKeystoreパス",
+                ),
                 keystore_path,
             );
             ui.add_space(6.0);
