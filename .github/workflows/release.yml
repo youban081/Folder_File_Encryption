@@ -44,7 +44,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
-        run: cargo build --locked --release --bins
+        run: |
+          cargo build --locked --release --bin ffen
+          cargo build --locked --release --no-default-features --bin ffen-cli
       - name: Optional Windows Authenticode signing
         if: runner.os == 'Windows' && env.WINDOWS_SIGN_CERT_BASE64 != ''
         env:

@@ -14,8 +14,8 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
 };
 use argon2::{Algorithm, Argon2, Params, Version};
-use chrono::{DateTime, Utc};
 use directories::ProjectDirs;
+use jiff::Timestamp;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -61,7 +61,7 @@ pub struct KeyRecord {
     pub key_hex: String,
     pub nonce_hex: String,
     pub plaintext_sha256: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     #[serde(default)]
     pub parent_id: Option<Uuid>,
     #[serde(default)]
@@ -103,7 +103,7 @@ pub struct VaultSummary {
     pub algorithm: String,
     pub original_name: String,
     pub vault_path: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub child_count: usize,
 }
 
@@ -620,7 +620,7 @@ impl Keystore {
             key_hex: hex::encode(*key),
             nonce_hex: String::new(),
             plaintext_sha256: String::new(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             parent_id,
             vault_path: None,
             children: Vec::new(),
@@ -2395,7 +2395,7 @@ mod tests {
             key_hex: sentinel.to_string(),
             nonce_hex: "00112233445566778899aabb".to_string(),
             plaintext_sha256: "00".repeat(32),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             parent_id: None,
             vault_path: None,
             children: Vec::new(),

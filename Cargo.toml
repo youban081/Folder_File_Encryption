@@ -6,14 +6,34 @@ rust-version = "1.89"
 license = "MIT"
 description = "Nested folder and file encryption tool with automatic key management"
 
+[features]
+default = ["gui"]
+gui = [
+    "dep:eframe",
+    "dep:egui",
+    "dep:rfd",
+    "dep:tray-icon",
+    "dep:notify-rust",
+    "dep:arboard",
+]
+
+[[bin]]
+name = "ffen"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "ffen-cli"
+path = "src/bin/ffen-cli.rs"
+
 [dependencies]
-# GUI / OS integration
-eframe = "0.31"
-egui = "0.31"
-rfd = "0.15"
-tray-icon = "0.19"
-notify-rust = "4"
-arboard = "3"
+# GUI / OS integration (optional: disabled for headless CLI builds via `--no-default-features`)
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"], optional = true }
+egui = { version = "0.31", default-features = false, features = ["default_fonts"], optional = true }
+rfd = { version = "0.15", optional = true }
+tray-icon = { version = "0.19", optional = true }
+notify-rust = { version = "4", optional = true }
+arboard = { version = "3", optional = true }
 
 # Automation / Threading
 notify = "7"
@@ -37,7 +57,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "2"
 sha2 = "0.10"
 hex = "0.4"
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "0.2", features = ["serde"] }
 directories = "5"
 trash = "5.4.0"
 

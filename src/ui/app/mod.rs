@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Local;
 use egui::{Align, Color32, CornerRadius, Frame, Layout, RichText, ScrollArea, Stroke, TextEdit};
+use jiff::{tz::TimeZone, Zoned};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
@@ -106,8 +106,8 @@ impl CachedVaultEntry {
         let path_lower = vault.vault_path.as_deref().map(str::to_lowercase);
         let created_local = vault
             .created_at
-            .with_timezone(&Local)
-            .format("%Y-%m-%d %H:%M")
+            .to_zoned(TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M")
             .to_string();
         let subtitle = format_vault_subtitle(vault.child_count, &created_local, lang);
         let file_exists = vault
@@ -397,7 +397,7 @@ impl FfenApp {
             self.logs.pop_front();
         }
         self.logs.push_back(LogEntry {
-            timestamp: format!("[{}]", Local::now().format("%H:%M:%S")),
+            timestamp: format!("[{}]", Zoned::now().strftime("%H:%M:%S")),
             level,
             message: message.into(),
         });
@@ -1040,7 +1040,7 @@ mod tests {
             vault_path: Some(r"C:\NonExistent\MyVault.ffen".to_string()),
             algorithm: "XChaCha20-Poly1305".to_string(),
             child_count: 42,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         };
         let cached = CachedVaultEntry::from_summary(summary);
         assert_eq!(cached.name_lower, "myproject_한글");
@@ -1119,7 +1119,7 @@ mod tests {
             vault_path: path.map(|s| s.to_string()),
             algorithm: algo.to_string(),
             child_count: children,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         }
     }
 

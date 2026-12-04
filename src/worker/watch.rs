@@ -222,7 +222,7 @@ pub(super) fn display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-#[cfg(not(test))]
+#[cfg(all(feature = "gui", not(test)))]
 pub(super) fn send_os_notification(summary: &str, body: &str) {
     let _ = notify_rust::Notification::new()
         .summary(summary)
@@ -230,7 +230,7 @@ pub(super) fn send_os_notification(summary: &str, body: &str) {
         .show();
 }
 
-#[cfg(test)]
+#[cfg(not(all(feature = "gui", not(test))))]
 pub(super) fn send_os_notification(_summary: &str, _body: &str) {}
 
 // ---------------------------------------------------------------------------

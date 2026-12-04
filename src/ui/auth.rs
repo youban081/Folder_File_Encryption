@@ -1258,7 +1258,7 @@ pub fn format_printable_recovery_sheet(recovery_key: &str, lang: Language) -> St
         Language::Japanese => "ja",
     };
     let generated_label = tr(lang, "생성 시각", "Generated", "作成日時");
-    let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let timestamp = jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S");
 
     format!(
         "<!DOCTYPE html>\n<html lang=\"{html_lang}\">\n<head>\n<meta charset=\"utf-8\">\n<title>{title}</title>\n\
