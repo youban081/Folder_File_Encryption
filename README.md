@@ -9,7 +9,7 @@
 ## 빌드와 실행
 
 - Rust 1.95 이상, Windows 10/11·macOS·Linux 그래픽 세션이 필요합니다.
-- Linux 빌드 패키지: libxcb-render0-dev, libxcb-shape0-dev, libxcb-xfixes0-dev, libxkbcommon-dev, libssl-dev, pkg-config.
+- Linux 빌드 패키지: libxcb-render0-dev, libxcb-shape0-dev, libxcb-xfixes0-dev, libxkbcommon-dev libxkbcommon-x11-dev, libssl-dev, pkg-config.
 - Linux 트레이는 StatusNotifier 호스트를 사용하며 GTK에 의존하지 않습니다. 트레이 초기화에 실패해도 창은 계속 사용할 수 있습니다.
 
 ```sh

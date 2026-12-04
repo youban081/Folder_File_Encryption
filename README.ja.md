@@ -9,7 +9,7 @@
 ## ビルドと起動
 
 - Rust 1.95以上と、Windows 10/11・macOS・Linuxのグラフィカルセッションが必要です。
-- Linuxのビルドパッケージ: libxcb-render0-dev、libxcb-shape0-dev、libxcb-xfixes0-dev、libxkbcommon-dev、libssl-dev、pkg-config。
+- Linuxのビルドパッケージ: libxcb-render0-dev、libxcb-shape0-dev、libxcb-xfixes0-dev、libxkbcommon-dev libxkbcommon-x11-dev、libssl-dev、pkg-config。
 - LinuxのトレイはGTKに依存せずStatusNotifierホストを使います。トレイ初期化に失敗してもウィンドウは利用できます。
 
 ```sh

@@ -9,7 +9,7 @@ A local desktop app for encrypting files and folders, with Korean, English and J
 ## Build and run
 
 - Requires Rust 1.95 or newer and a Windows 10/11, macOS or Linux graphical session.
-- Linux build packages: libxcb-render0-dev, libxcb-shape0-dev, libxcb-xfixes0-dev, libxkbcommon-dev, libssl-dev, pkg-config.
+- Linux build packages: libxcb-render0-dev, libxcb-shape0-dev, libxcb-xfixes0-dev, libxkbcommon-dev libxkbcommon-x11-dev, libssl-dev, pkg-config.
 - The Linux tray uses a StatusNotifier host without GTK. The window remains usable if tray initialization fails.
 
 ```sh
