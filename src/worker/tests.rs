@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn pending_lock_discards_queued_work_without_resetting_cancellation() {
     let tmp = TempDirGuard::new("lock_priority");
-    let (tx, _rx) = crossbeam_channel::unbounded();
+    let (tx, rx) = crossbeam_channel::unbounded();
     let cancel = Arc::new(AtomicBool::new(true));
     let urgent_lock = Arc::new(AtomicBool::new(true));
     let mut state = WorkerState::new(tx, None, Arc::clone(&cancel), Arc::clone(&urgent_lock));
@@ -26,8 +26,32 @@ fn pending_lock_discards_queued_work_without_resetting_cancellation() {
     assert!(cancel.load(Ordering::SeqCst));
     assert!(source.exists());
     assert!(!out.exists());
+    assert!(!rx
+        .try_iter()
+        .any(|event| matches!(event, WorkerEvent::Locked)));
     state.handle_command(WorkerCommand::LockKeystore);
+    assert!(urgent_lock.load(Ordering::SeqCst));
+    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+    cmd_tx.send(WorkerCommand::RefreshVaults).unwrap();
+    assert!(!state.finish_pending_lock(&cmd_rx));
+    assert!(cmd_rx.is_empty());
     assert!(!urgent_lock.load(Ordering::SeqCst));
+    assert_eq!(
+        rx.try_iter()
+            .filter(|event| matches!(event, WorkerEvent::Locked))
+            .count(),
+        1
+    );
+    state.handle_command(WorkerCommand::UnlockKeystore {
+        path: tmp.path().join("keystore.ffen.db"),
+        master_password: "pass".to_string(),
+    });
+    assert!(state.keystore.is_some());
+    state.handle_command(WorkerCommand::LockKeystore);
+    assert!(state.keystore.is_some(), "a stale wake-up must not re-lock");
+    assert!(!rx
+        .try_iter()
+        .any(|event| matches!(event, WorkerEvent::Locked)));
 }
 
 #[test]

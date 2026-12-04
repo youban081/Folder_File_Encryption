@@ -1,0 +1,125 @@
+# Vendored ksni 0.3.8; see package.metadata.ffen for the maintained zbus compatibility change.
+[package]
+edition = "2021"
+rust-version = "1.95"
+name = "ksni"
+version = "0.3.8"
+authors = ["iovxw <iovxw@outlook.com>"]
+build = false
+exclude = [
+    "reference/",
+    "spec/",
+]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = """
+A Rust implementation of the KDE/freedesktop StatusNotifierItem specification
+"""
+keywords = [
+    "systray",
+    "linux",
+    "gui",
+]
+categories = ["api-bindings"]
+license = "Unlicense"
+repository = "https://github.com/iovxw/ksni"
+
+[package.metadata.docs.rs]
+features = [
+    "blocking",
+    "node",
+    "ayatana",
+]
+
+[features]
+async-io = [
+    "dep:async-io",
+    "dep:async-lock",
+    "dep:async-executor",
+    "dep:futures-lite",
+    "dep:futures-channel",
+    "dep:task-local",
+    "zbus/default-rt",
+]
+ayatana = []
+blocking = []
+default = ["tokio"]
+node = []
+tokio = [
+    "dep:tokio",
+    "zbus/tokio",
+]
+
+[lib]
+name = "ksni"
+path = "src/lib.rs"
+
+[dependencies.arc-swap]
+version = "1"
+
+[dependencies.async-executor]
+version = "1"
+optional = true
+
+[dependencies.async-io]
+version = "2"
+optional = true
+
+[dependencies.async-lock]
+version = "3"
+optional = true
+
+[dependencies.crossbeam-queue]
+version = "0.3"
+
+[dependencies.futures-channel]
+version = "0.3"
+optional = true
+
+[dependencies.futures-lite]
+version = "2"
+optional = true
+
+[dependencies.futures-util]
+version = "0.3"
+
+[dependencies.pastey]
+version = "0.2"
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+
+[dependencies.task-local]
+version = "0.1"
+optional = true
+
+[dependencies.tokio]
+version = "1"
+features = [
+    "rt",
+    "macros",
+]
+optional = true
+
+[dependencies.zbus]
+version = "6"
+features = ["proxy", "service"]
+default-features = false
+
+
+[package.metadata.ffen]
+upstream = "https://github.com/iovxw/ksni/tree/v0.3.8"
+change = "Use maintained zbus 6; keep upstream tray API and Unlicense"
+
+[dev-dependencies.macro_rules_attribute]
+version = "0.2"
+
+[dev-dependencies.smol-macros]
+version = "0.1"
+
+[dev-dependencies.smol]
+version = "2"

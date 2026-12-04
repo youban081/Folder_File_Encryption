@@ -39,6 +39,10 @@ pub enum AuthAction {
     ImportBackup {
         src_path: PathBuf,
     },
+    ImportAuthenticatedBackup {
+        src_path: PathBuf,
+        master_password: String,
+    },
 }
 
 impl std::fmt::Debug for AuthAction {
@@ -56,6 +60,11 @@ impl std::fmt::Debug for AuthAction {
                 .debug_struct("Recover")
                 .field("recovery_key", &"[REDACTED]")
                 .field("new_master_password", &"[REDACTED]")
+                .finish(),
+            Self::ImportAuthenticatedBackup { src_path, .. } => f
+                .debug_struct("ImportAuthenticatedBackup")
+                .field("src_path", src_path)
+                .field("master_password", &"[REDACTED]")
                 .finish(),
             Self::ImportBackup { src_path } => f
                 .debug_struct("ImportBackup")
@@ -164,7 +173,8 @@ impl AuthState {
         let mut lang_changed = false;
         let lang = *language;
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::Area::new(egui::Id::unique("auth_root")).order(egui::Order::Background).fixed_pos(ctx.content_rect().min).show(ctx, |ui| {
+ ui.set_min_size(ctx.content_rect().size());
             // Top-right compact language switcher on the lock/setup screen.
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 egui::ComboBox::from_id_salt("auth_language_selector")
@@ -278,9 +288,9 @@ impl AuthState {
                                 )
                                 .on_hover_text(tr(
                                     lang,
-                                    "기존에 백업해 둔 keystore.ffen.db 파일을 불러옵니다.",
-                                    "Restore a previously backed-up keystore.ffen.db file.",
-                                    "以前バックアップした keystore.ffen.db ファイルを読み込みます。",
+                                    "백업의 마스터 비밀번호를 입력한 뒤 가져오세요. 기존 저장소는 별도 사본으로 보존됩니다.",
+                                    "Enter the backup master password before importing. The existing keystore is retained in a separate copy.",
+                                    "バックアップのマスターパスワードを入力してから取り込んでください。既存のキーストアは別のコピーとして保存されます。",
                                 ))
                                 .clicked()
                             {
@@ -288,10 +298,15 @@ impl AuthState {
                                     .add_filter("ffen Keystore", &["db"])
                                     .pick_file()
                                 {
-                                    self.clear_secret_inputs();
-                                    self.validation_error = None;
-                                    self.recovery_mode = false;
-                                    action = Some(AuthAction::ImportBackup { src_path });
+                                    if self.password_input.is_empty() {
+                                        self.validation_error = Some(tr(lang, "가져오기 전에 백업의 마스터 비밀번호를 입력하세요.", "Enter the backup master password before importing.", "取り込む前にバックアップのマスターパスワードを入力してください。").to_string());
+                                    } else {
+                                        let master_password = std::mem::take(&mut self.password_input);
+                                        self.clear_secret_inputs();
+                                        self.validation_error = None;
+                                        self.recovery_mode = false;
+                                        action = Some(AuthAction::ImportAuthenticatedBackup { src_path, master_password });
+                                    }
                                 }
                             }
                         });
@@ -782,11 +797,11 @@ impl AuthState {
 
         let pal = ThemePalette::for_ctx(ctx);
         // Dimmed backdrop blocks clicks to underlying UI while the recovery key modal is open.
-        egui::Area::new(egui::Id::new("recovery_key_modal_backdrop"))
+        egui::Area::new(egui::Id::unique("recovery_key_modal_backdrop"))
             .order(egui::Order::Middle)
             .fixed_pos(egui::pos2(0.0, 0.0))
             .show(ctx, |ui| {
-                let rect = ctx.screen_rect();
+                let rect = ctx.content_rect();
                 let resp = ui.allocate_rect(rect, egui::Sense::click());
                 let _ = resp;
                 ui.painter()
@@ -794,7 +809,7 @@ impl AuthState {
             });
 
         let mut should_close = false;
-        let max_w = (ctx.screen_rect().width() - 32.0).clamp(320.0, 560.0);
+        let max_w = (ctx.content_rect().width() - 32.0).clamp(320.0, 560.0);
 
         egui::Window::new(tr(
             lang,
@@ -802,7 +817,7 @@ impl AuthState {
             "Recovery Key Backup Required",
             "リカバリーキーのバックアップ必須",
         ))
-        .id(egui::Id::new("recovery_key_backup_modal"))
+        .id(egui::Id::unique("recovery_key_backup_modal"))
         .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
@@ -908,7 +923,12 @@ impl AuthState {
                         .save_file()
                     {
                         let mut html = format_printable_recovery_sheet(&recovery_key, lang);
-                        let write_res = std::fs::write(&dest, html.as_bytes());
+                        let write_res = crate::secure_fs::create_private_file(&dest).and_then(|mut file| {
+                            use std::io::Write;
+                            file.write_all(html.as_bytes())?;
+                            file.sync_all()?;
+                            crate::secure_fs::sync_parent(&dest)
+                        });
                         html.zeroize();
                         match write_res {
                             Ok(()) => {
@@ -1357,7 +1377,8 @@ mod tests {
 
                 let mut action = None;
                 let mut lang_changed = false;
-                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let mut rendered = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let ctx = &ui.ctx().clone();
                     let (a, changed) = state.show_auth_screen(
                         ctx,
                         keystore_exists,
@@ -1369,6 +1390,7 @@ mod tests {
                     action = a;
                     lang_changed = changed;
                 });
+                rendered.textures_delta.clear();
                 assert!(action.is_none());
                 assert!(!lang_changed);
             }
@@ -1383,9 +1405,11 @@ mod tests {
             state.open_recovery_key_modal(
                 "0123-4567-89AB-CDEF-0123-4567-89AB-CDEF-0123-4567-89AB-CDEF-0123-4567".to_string(),
             );
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut rendered = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = &ui.ctx().clone();
                 state.show_recovery_key_modal(ctx, lang);
             });
+            rendered.textures_delta.clear();
             assert!(state.is_recovery_modal_open());
         }
     }

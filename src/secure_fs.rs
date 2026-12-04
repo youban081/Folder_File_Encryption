@@ -3,6 +3,116 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Create an owner-only file before any secret bytes are written.
+pub(crate) fn create_private_file(path: &Path) -> io::Result<fs::File> {
+    reject_links(path)?;
+    #[cfg(windows)]
+    {
+        windows::create_private_file(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        opts.open(path)
+    }
+}
+
+/// Filesystem metadata must be committed before original deletion is authorized.
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?
+        .sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+pub(crate) fn sync_tree(path: &Path) -> io::Result<()> {
+    use rayon::prelude::*;
+    if path.is_dir() {
+        // Bridge the iterator rather than collecting every path in memory.
+        walkdir::WalkDir::new(path)
+            .into_iter()
+            .par_bridge()
+            .try_for_each(|entry| {
+                let entry = entry.map_err(io::Error::other)?;
+                if entry.file_type().is_dir() {
+                    Ok(())
+                } else {
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(entry.path())?
+                        .sync_all()
+                }
+            })?;
+        // Directory entries become durable only after all file flushes complete.
+        #[cfg(unix)]
+        for entry in walkdir::WalkDir::new(path).contents_first(true) {
+            let entry = entry.map_err(io::Error::other)?;
+            if entry.file_type().is_dir() {
+                fs::File::open(entry.path())?.sync_all()?;
+            }
+        }
+    } else {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?
+            .sync_all()?;
+    }
+    Ok(())
+}
+
+/// Reject attached streams which the content-only vault format cannot preserve.
+pub(crate) fn reject_unpreserved_streams(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows::reject_unpreserved_streams(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+pub(crate) fn require_single_link(file: &fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    let links = {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata()?.nlink()
+    };
+    #[cfg(windows)]
+    let links = windows::link_count(file)?;
+    #[cfg(not(any(unix, windows)))]
+    return Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Safe hardlink inspection is unavailable",
+    ));
+    #[cfg(any(unix, windows))]
+    if links != 1 {
+        return Err(io::Error::other(
+            "Secure wipe refused: file has multiple hard links",
+        ));
+    }
+    Ok(())
+}
+
 fn user_tag() -> String {
     #[cfg(unix)]
     {
@@ -57,7 +167,7 @@ pub(crate) fn available_disk_space(path: &Path) -> Option<u64> {
 
 /// Parses available bytes from POSIX `df -Pk` output, handling mount points and
 /// filesystem names that contain spaces by anchoring on the `Capacity%` column.
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code))]
 fn parse_df_pk_available_bytes(stdout: &str) -> Option<u64> {
     let data_line = stdout.lines().nth(1)?;
     let cols: Vec<&str> = data_line.split_whitespace().collect();
@@ -144,6 +254,13 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
 /// on conflicts, including empty directories, dangling links and concurrent creators.
 pub(crate) fn publish_new(src: &Path, dst: &Path) -> io::Result<()> {
     reject_links(dst)?;
+    sync_tree(src)?;
+    publish_new_inner(src, dst)?;
+    sync_parent(dst)?;
+    sync_parent(src)
+}
+
+fn publish_new_inner(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         windows::publish_new(src, dst)
@@ -310,6 +427,148 @@ mod windows {
     use super::*;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
+    pub(super) fn create_private_file(path: &Path) -> io::Result<fs::File> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::{
+            Foundation::{LocalFree, INVALID_HANDLE_VALUE},
+            Security::{
+                Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                SECURITY_ATTRIBUTES,
+            },
+            Storage::FileSystem::{
+                CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
+            },
+        };
+        let sddl: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut descriptor = std::ptr::null_mut();
+        let name = wide(path);
+        // SAFETY: NUL terminated strings, valid out pointer and descriptor lifetime spans CreateFileW.
+        unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let attrs = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor,
+                bInheritHandle: 0,
+            };
+            let handle = CreateFileW(
+                name.as_ptr(),
+                0xC0000000,
+                0,
+                &attrs,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            );
+            let error = (handle == INVALID_HANDLE_VALUE).then(io::Error::last_os_error);
+            LocalFree(descriptor);
+            if let Some(error) = error {
+                Err(error)
+            } else {
+                Ok(fs::File::from_raw_handle(handle))
+            }
+        }
+    }
+
+    pub(super) fn link_count(file: &fs::File) -> io::Result<u64> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+        // SAFETY: valid live file handle and writable output structure.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(u64::from(unsafe { info.assume_init() }.nNumberOfLinks))
+    }
+
+    pub(super) fn reject_unpreserved_streams(path: &Path) -> io::Result<()> {
+        use windows_sys::Win32::{
+            Foundation::{GetLastError, ERROR_HANDLE_EOF, INVALID_HANDLE_VALUE},
+            Storage::FileSystem::{
+                FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
+                WIN32_FIND_STREAM_DATA,
+            },
+        };
+        let mut data = std::mem::MaybeUninit::<WIN32_FIND_STREAM_DATA>::zeroed();
+        // SAFETY: path is terminated and data is writable; handle closed below on all paths.
+        let handle = unsafe {
+            FindFirstStreamW(
+                wide(path).as_ptr(),
+                FindStreamInfoStandard,
+                data.as_mut_ptr().cast(),
+                0,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let error = unsafe { GetLastError() };
+            if error == ERROR_HANDLE_EOF {
+                return Ok(());
+            }
+            // FAT/exFAT do not implement stream enumeration. Confirm the filesystem cannot
+            // contain named streams instead of rejecting an otherwise supported source.
+            use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+            use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .access_mode(0x80)
+                .share_mode(7)
+                .custom_flags(0x02200000)
+                .open(path)?;
+            let mut flags = 0;
+            // SAFETY: live attribute-read handle, writable flags pointer, unused buffers null/zero.
+            let inspected = unsafe {
+                GetVolumeInformationByHandleW(
+                    file.as_raw_handle(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut flags,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if inspected != 0 && flags & 0x00040000 == 0 {
+                return Ok(());
+            }
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+        let result = (|| loop {
+            let current = unsafe { data.assume_init_ref() };
+            let n = current
+                .cStreamName
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(current.cStreamName.len());
+            if String::from_utf16_lossy(&current.cStreamName[..n]) != "::$DATA" {
+                return Err(io::Error::other("Source has named NTFS streams; encryption refused to preserve all original data"));
+            }
+            if unsafe { FindNextStreamW(handle, data.as_mut_ptr().cast()) } == 0 {
+                let error = unsafe { GetLastError() };
+                return if error == ERROR_HANDLE_EOF {
+                    Ok(())
+                } else {
+                    Err(io::Error::from_raw_os_error(error as i32))
+                };
+            }
+        })();
+        unsafe {
+            FindClose(handle);
+        }
+        result
+    }
     #[repr(C)]
     struct SecurityAttributes {
         length: u32,

@@ -24,6 +24,7 @@ pub(crate) fn inspect_vault_with_cancel(
     keystore: &Keystore,
     cancel: Option<&AtomicBool>,
 ) -> Result<VaultInspection> {
+    validate_vault_extension(vault_path)?;
     if !vault_path.is_file() {
         return Err(FfenError::InvalidPath(format!(
             "Vault file does not exist: {}",
@@ -31,7 +32,7 @@ pub(crate) fn inspect_vault_with_cancel(
         )));
     }
 
-    let header = crypto::read_evault_header(vault_path)?;
+    let header = crypto::read_vault_header(vault_path)?;
     let temp_dir = TempDirGuard::new("inspect")?;
 
     let (container_path, layer_count) = match header.layer_kind {
@@ -81,7 +82,7 @@ pub(crate) fn inspect_vault_with_cancel(
         }
     };
 
-    let container_header = crypto::read_evault_header(&container_path)?;
+    let container_header = crypto::read_vault_header(&container_path)?;
     let dek_bytes = keystore.get_key(container_header.entry_id)?;
     let dek_key = Key256::from_bytes(*dek_bytes);
 
@@ -94,6 +95,7 @@ pub(crate) fn inspect_vault_with_cancel(
         cancel,
     )?;
     let manifest: FolderManifest = serde_json::from_slice(&manifest_bytes)?;
+    validate_manifest(&manifest)?;
     if manifest.version != MANIFEST_VERSION {
         return Err(FfenError::InvalidFormat(format!(
             "Unsupported folder manifest version: {}",
@@ -143,6 +145,7 @@ pub fn decrypt_vault_selected(
         Some(&filter),
         progress,
         cancel,
+        false,
     )
 }
 
@@ -157,18 +160,22 @@ pub fn decrypt_vault_with_cancel(
     progress: Option<ProgressCallback>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<DecryptResult> {
-    decrypt_vault_internal(vault_path, output_dir, keystore, None, progress, cancel)
+    decrypt_vault_internal(
+        vault_path, output_dir, keystore, None, progress, cancel, false,
+    )
 }
 
-fn decrypt_vault_internal(
+pub(super) fn decrypt_vault_internal(
     vault_path: &Path,
     output_dir: &Path,
     keystore: &Keystore,
     selected_rel_paths: Option<&HashSet<&str>>,
     progress: Option<ProgressCallback>,
     cancel: Option<Arc<AtomicBool>>,
+    verify_only: bool,
 ) -> Result<DecryptResult> {
     check_cancelled(&cancel)?;
+    validate_vault_extension(vault_path)?;
 
     if !vault_path.is_file() {
         return Err(FfenError::InvalidPath(format!(
@@ -177,7 +184,7 @@ fn decrypt_vault_internal(
         )));
     }
 
-    let header = crypto::read_evault_header(vault_path)?;
+    let header = crypto::read_vault_header(vault_path)?;
     let _output_guard = CreatedOutputGuard(if output_dir.exists() {
         None
     } else {
@@ -239,7 +246,7 @@ fn decrypt_vault_internal(
                 )));
             }
 
-            let inner_header = crypto::read_evault_header(&inner_vault_path)?;
+            let inner_header = crypto::read_vault_header(&inner_vault_path)?;
             if inner_header.layer_kind != LayerKind::FolderContainer {
                 return Err(FfenError::InvalidFormat(format!(
                     "Expected FolderContainer inside OuterWrapper, found {:?}",
@@ -270,6 +277,7 @@ fn decrypt_vault_internal(
                 selected_rel_paths,
                 progress: &progress,
                 cancel: &cancel,
+                verify_only,
             };
             decrypt_folder_container(&inner_vault_path, &ctx)
         }
@@ -283,6 +291,7 @@ fn decrypt_vault_internal(
                 selected_rel_paths,
                 progress: &progress,
                 cancel: &cancel,
+                verify_only,
             };
             decrypt_folder_container(vault_path, &ctx)
         }
@@ -302,6 +311,7 @@ struct DecryptContext<'a> {
     selected_rel_paths: Option<&'a HashSet<&'a str>>,
     progress: &'a Option<ProgressCallback>,
     cancel: &'a Option<Arc<AtomicBool>>,
+    verify_only: bool,
 }
 
 /// Shared helper to decrypt a Layer 2 `FolderContainer` and all inner Layer 1 `File` entries.
@@ -322,7 +332,7 @@ fn decrypt_folder_container(
         "Decrypting folder container",
     );
 
-    let container_header = crypto::read_evault_header(container_path)?;
+    let container_header = crypto::read_vault_header(container_path)?;
     let dek_bytes = ctx.keystore.get_key(container_header.entry_id)?;
     let dek_key = Key256::from_bytes(*dek_bytes);
 
@@ -397,6 +407,23 @@ fn decrypt_folder_container(
         )));
     }
 
+    validate_manifest(&manifest)?;
+    if !ctx.verify_only {
+        let required_plaintext = manifest
+            .entries
+            .iter()
+            .filter(|e| {
+                ctx.selected_rel_paths
+                    .is_none_or(|s| s.contains(e.rel_path.as_str()))
+            })
+            .map(|e| e.plaintext_size)
+            .sum::<u64>();
+        ensure_sufficient_disk_space(
+            ctx.output_dir,
+            required_plaintext.saturating_add(1024 * 1024),
+            "restored output",
+        )?;
+    }
     // Validate all empty_dirs and entry paths against path traversal BEFORE writing anything.
     // For partial decryption (`selected_rel_paths.is_some()`), skip recreating unrelated empty dirs.
     let mut validated_empty_dirs = Vec::new();
@@ -420,15 +447,17 @@ fn decrypt_folder_container(
         expected_size: u64,
         expected_sha256: String,
         fek_key: Key256,
+        metadata: Option<FileMetadata>,
     }
 
     let staged_root = ctx.temp_root.join("staged");
-    fs::create_dir_all(&staged_root)?;
+    if !ctx.verify_only {
+        fs::create_dir_all(&staged_root)?;
+    }
     let mut created_staged_dirs: HashSet<PathBuf> = HashSet::new();
     created_staged_dirs.insert(staged_root.clone());
 
     let mut tasks = Vec::with_capacity(manifest.entries.len());
-    let mut seen_rel_paths_lower: HashSet<String> = HashSet::with_capacity(manifest.entries.len());
     for entry in manifest.entries {
         check_cancelled(ctx.cancel)?;
         if let Some(selected) = ctx.selected_rel_paths {
@@ -436,15 +465,8 @@ fn decrypt_folder_container(
                 continue;
             }
         }
-        validate_single_name(&entry.enc_filename)?;
-        let rel_path_buf = validate_relative_path(&entry.rel_path)?;
-        let rel_lower = entry.rel_path.to_lowercase();
-        if !seen_rel_paths_lower.insert(rel_lower) {
-            return Err(FfenError::InvalidPath(format!(
-                "Duplicate or case-colliding path in manifest: '{}'",
-                entry.rel_path
-            )));
-        }
+        // validate_manifest already checked every reference and portable path.
+        let rel_path_buf = Path::new(&entry.rel_path);
 
         let source = if let Some(bytes) = unpacked_inmem.remove(&entry.enc_filename) {
             EncryptedSource::Memory(bytes)
@@ -462,10 +484,10 @@ fn decrypt_folder_container(
         let staged_path = if manifest.is_single_file {
             staged_root.join(&manifest.root_name)
         } else {
-            staged_root.join(&manifest.root_name).join(&rel_path_buf)
+            staged_root.join(&manifest.root_name).join(rel_path_buf)
         };
 
-        if let Some(parent) = staged_path.parent() {
+        if let Some(parent) = staged_path.parent().filter(|_| !ctx.verify_only) {
             if !created_staged_dirs.contains(parent) {
                 fs::create_dir_all(parent)?;
                 created_staged_dirs.insert(parent.to_path_buf());
@@ -483,6 +505,7 @@ fn decrypt_folder_container(
             expected_size: entry.plaintext_size,
             expected_sha256: entry.plaintext_sha256,
             fek_key,
+            metadata: entry.metadata,
         });
     }
 
@@ -514,30 +537,35 @@ fn decrypt_folder_container(
     let completed = AtomicU64::new(0);
     let throttle = ProgressThrottle::new();
 
-    let decrypted_sizes: Vec<u64> = tasks
+    let total_plaintext_bytes = tasks
         .par_iter()
         .map(|task| -> Result<u64> {
             check_cancelled(ctx.cancel)?;
 
-            let dec_stats = match &task.source {
-                EncryptedSource::Memory(bytes) => {
-                    let mut reader = Cursor::new(bytes.as_slice());
-                    let mut writer = create_private_file(&task.staged_path)?;
-                    crypto::decrypt_stream_with_cancel(
-                        &mut reader,
-                        &mut writer,
-                        &task.fek_key,
-                        |_| {},
-                        ctx.cancel.as_deref(),
-                    )?
+            let mut reader: Box<dyn Read + '_> = match &task.source {
+                EncryptedSource::Memory(bytes) => Box::new(Cursor::new(bytes.as_slice())),
+                EncryptedSource::Disk(path) => {
+                    Box::new(BufReader::with_capacity(256 * 1024, File::open(path)?))
                 }
-                EncryptedSource::Disk(enc_path) => crypto::decrypt_file_with_cancel(
-                    enc_path,
-                    &task.staged_path,
-                    &task.fek_key,
-                    ctx.cancel.as_deref(),
-                )?,
             };
+            let mut output_file = if ctx.verify_only {
+                None
+            } else {
+                Some(create_private_file(&task.staged_path)?)
+            };
+            let mut sink = io::sink();
+            let mut writer: &mut dyn Write = match output_file.as_mut() {
+                Some(file) => file,
+                None => &mut sink,
+            };
+            let dec_stats = crypto::decrypt_stream_with_cancel(
+                &mut reader,
+                &mut writer,
+                &task.fek_key,
+                |_| {},
+                ctx.cancel.as_deref(),
+            )?;
+            writer.flush()?;
 
             check_cancelled(ctx.cancel)?;
 
@@ -567,6 +595,9 @@ fn decrypt_folder_container(
                     task.rel_path_str, task.expected_size, dec_stats.plaintext_bytes
                 )));
             }
+            if let (Some(metadata), Some(file)) = (&task.metadata, &output_file) {
+                metadata.apply(file)?;
+            }
 
             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
             if ctx.progress.is_some() && throttle.should_emit(done, total_files) {
@@ -581,20 +612,29 @@ fn decrypt_folder_container(
 
             Ok(dec_stats.plaintext_bytes)
         })
-        .collect::<Result<Vec<_>>>()?;
-
-    let mut total_plaintext_bytes: u64 = 0;
-    for sz in decrypted_sizes {
-        total_plaintext_bytes = total_plaintext_bytes
-            .checked_add(sz)
-            .ok_or_else(|| FfenError::Other("Total plaintext byte count overflow".to_string()))?;
-    }
+        .try_reduce(
+            || 0u64,
+            |a, b| {
+                a.checked_add(b)
+                    .ok_or_else(|| FfenError::Other("Total plaintext byte count overflow".into()))
+            },
+        )?;
 
     // Reclaim inner_unpacked space before fsync & publication.
     let _ = fs::remove_dir_all(&inner_unpacked_dir);
 
     // Check cancellation one final time before committing to output_dir.
     check_cancelled(ctx.cancel)?;
+
+    if ctx.verify_only {
+        return Ok(DecryptResult {
+            vault_id: ctx.top_vault_id,
+            output_path: ctx.output_dir.join(&manifest.root_name),
+            layer_count: ctx.layer_count,
+            file_count: tasks.len(),
+            total_plaintext_bytes,
+        });
+    }
 
     // All files verified 100%; now commit from staging to output_dir.
     create_output_dir(ctx.output_dir)?;
@@ -607,15 +647,8 @@ fn decrypt_folder_container(
             fs::create_dir_all(staged_path.join(empty_dir))?;
         }
     }
-    // All staged plaintext must be durable before a single no-replace publication.
-    for task in &tasks {
-        check_cancelled(ctx.cancel)?;
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&task.staged_path)?
-            .sync_all()?;
-    }
+    // Metadata is already applied through each task's original file handle.
+    // Publication synchronizes all completed files before the no-replace rename.
     check_cancelled(ctx.cancel)?;
     crate::secure_fs::publish_new(&staged_path, &output_path)?;
 

@@ -1,4 +1,4 @@
-//! System tray integration using `tray-icon` v0.19 with an in-memory procedural icon.
+//! System tray integration using `tray-icon` with an in-memory procedural icon.
 
 use std::sync::Arc;
 
@@ -24,7 +24,7 @@ pub struct SystemTray {
 
 impl Drop for SystemTray {
     fn drop(&mut self) {
-        MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+        MenuEvent::set_event_handler(None);
         TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
     }
 }
@@ -92,7 +92,7 @@ impl SystemTray {
 
         let menu_tx = tx.clone();
         let menu_cb = on_event.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             let action = if event.id == show_id {
                 Some(TrayAction::Show)
             } else if event.id == lock_id {
@@ -108,7 +108,7 @@ impl SystemTray {
                     cb();
                 }
             }
-        }));
+        })));
 
         let icon_tx = tx;
         let icon_cb = on_event;

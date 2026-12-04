@@ -1,5 +1,15 @@
 # Rust build artifacts
 /target/
+/dist/
+*.log
+*.ffenp
+*.db
+*.pfx
+*.p12
+*.pem
+.env
+.env.*
+ffen_recovery_sheet*.html
 **/*.rs.bk
 *.pdb
 
@@ -10,9 +20,11 @@
 keystore.ffen.db
 *.ffen.db.lock
 *.tmp
-!tests/fixtures/**
-!tests/fixtures/v1/*
 
 # OS generated files
 .DS_Store
 Thumbs.db
+
+# Synthetic public compatibility fixtures only
+!tests/fixtures/v1/*.ffen
+!tests/fixtures/v1/keystore.ffen.db

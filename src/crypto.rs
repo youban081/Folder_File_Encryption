@@ -83,20 +83,11 @@ pub(crate) fn verify_file_with_cancel(
     key: &Key256,
     cancel: Option<&AtomicBool>,
 ) -> Result<DecryptStats> {
-    verify_file_with_cancel_progress(path, key, cancel, |_| {})
-}
-
-pub(crate) fn verify_file_with_cancel_progress<F: FnMut(u64)>(
-    path: &Path,
-    key: &Key256,
-    cancel: Option<&AtomicBool>,
-    on_progress: F,
-) -> Result<DecryptStats> {
     let src_file = File::open(path)?;
     let buf_cap = adaptive_io_buf_capacity(&src_file);
     let mut reader = CancellableReader::new(BufReader::with_capacity(buf_cap, src_file), cancel);
     let mut sink = io::sink();
-    decrypt_stream(&mut reader, &mut sink, key, on_progress)
+    decrypt_stream(&mut reader, &mut sink, key, |_| {})
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -126,7 +117,7 @@ pub(crate) fn encrypt_file_with_cancel_progress<F: FnMut(u64)>(
     let src_file = File::open(src)?;
     let buf_cap = adaptive_io_buf_capacity(&src_file);
     let mut reader = CancellableReader::new(BufReader::with_capacity(buf_cap, src_file), cancel);
-    let mut writer = BufWriter::with_capacity(buf_cap, File::create(dst)?);
+    let mut writer = BufWriter::with_capacity(buf_cap, crate::secure_fs::create_private_file(dst)?);
     let res = (|| -> Result<EncryptStats> {
         let stats = encrypt_stream(
             &mut reader,
@@ -154,28 +145,12 @@ pub(crate) fn decrypt_file_with_cancel(
     key: &Key256,
     cancel: Option<&AtomicBool>,
 ) -> Result<DecryptStats> {
-    decrypt_file_with_cancel_progress(src, dst, key, cancel, |_| {})
-}
-
-pub(crate) fn decrypt_file_with_cancel_progress<F: FnMut(u64)>(
-    src: &Path,
-    dst: &Path,
-    key: &Key256,
-    cancel: Option<&AtomicBool>,
-    on_progress: F,
-) -> Result<DecryptStats> {
     let src_file = File::open(src)?;
     let buf_cap = adaptive_io_buf_capacity(&src_file);
     let mut reader = CancellableReader::new(BufReader::with_capacity(buf_cap, src_file), cancel);
-    let mut writer = BufWriter::with_capacity(
-        buf_cap,
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dst)?,
-    );
+    let mut writer = BufWriter::with_capacity(buf_cap, crate::secure_fs::create_private_file(dst)?);
     let res = (|| -> Result<DecryptStats> {
-        let stats = decrypt_stream(&mut reader, &mut writer, key, on_progress)?;
+        let stats = decrypt_stream(&mut reader, &mut writer, key, |_| {})?;
         writer.flush()?;
         Ok(stats)
     })();
@@ -187,10 +162,10 @@ pub(crate) fn decrypt_file_with_cancel_progress<F: FnMut(u64)>(
 }
 
 /// Magic header bytes identifying a `.ffen` binary stream.
-pub const EVAULT_MAGIC: [u8; 4] = *b"FFEN";
+pub const FFEN_MAGIC: [u8; 4] = *b"FFEN";
 
 /// Current `.ffen` binary format version.
-pub const EVAULT_VERSION: u8 = 1;
+pub const FFEN_VERSION: u8 = 1;
 
 /// Default streaming chunk size (256 KiB).
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
@@ -325,7 +300,7 @@ impl LayerKind {
 /// - `nonce_len`: `u8` (12 or 24)
 /// - `base_nonce`: `[u8; nonce_len]`
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EvaultHeader {
+pub struct VaultHeader {
     pub version: u8,
     pub cipher: CipherSuite,
     pub layer_kind: LayerKind,
@@ -334,8 +309,8 @@ pub struct EvaultHeader {
     pub base_nonce: Vec<u8>,
 }
 
-impl EvaultHeader {
-    /// Creates a new `EvaultHeader` with a fresh random `base_nonce`.
+impl VaultHeader {
+    /// Creates a new `VaultHeader` with a fresh random `base_nonce`.
     pub fn new(
         cipher: CipherSuite,
         layer_kind: LayerKind,
@@ -346,7 +321,7 @@ impl EvaultHeader {
         let mut base_nonce = vec![0u8; cipher.nonce_len()];
         OsRng.fill_bytes(&mut base_nonce);
         Ok(Self {
-            version: EVAULT_VERSION,
+            version: FFEN_VERSION,
             cipher,
             layer_kind,
             chunk_size,
@@ -357,7 +332,7 @@ impl EvaultHeader {
 
     /// Serializes this header into a stack buffer, returning `(buffer, len)`.
     fn to_stack_bytes(&self) -> Result<([u8; MAX_HEADER_LEN], usize)> {
-        if self.version != EVAULT_VERSION {
+        if self.version != FFEN_VERSION {
             return Err(FfenError::InvalidFormat(format!(
                 "unsupported .ffen vault version: {}",
                 self.version
@@ -376,7 +351,7 @@ impl EvaultHeader {
 
         let total_len = 28 + expected_nonce_len;
         let mut buf = [0u8; MAX_HEADER_LEN];
-        buf[0..4].copy_from_slice(&EVAULT_MAGIC);
+        buf[0..4].copy_from_slice(&FFEN_MAGIC);
         buf[4] = self.version;
         buf[5] = self.cipher as u8;
         buf[6] = self.layer_kind as u8;
@@ -400,13 +375,13 @@ impl EvaultHeader {
         Ok(())
     }
 
-    /// Reads and validates an `EvaultHeader` from `reader`.
+    /// Reads and validates an `VaultHeader` from `reader`.
     pub fn read_from<R: Read>(reader: &mut R) -> Result<Self> {
         let (header, _raw, _raw_len) = Self::read_from_with_bytes(reader)?;
         Ok(header)
     }
 
-    /// Reads an `EvaultHeader` and returns the parsed header along with its exact wire bytes on the stack.
+    /// Reads an `VaultHeader` and returns the parsed header along with its exact wire bytes on the stack.
     fn read_from_with_bytes<R: Read>(
         reader: &mut R,
     ) -> Result<(Self, [u8; MAX_HEADER_LEN], usize)> {
@@ -414,14 +389,14 @@ impl EvaultHeader {
         let mut raw = [0u8; MAX_HEADER_LEN];
         read_exact_checked(reader, &mut raw[..28], ".ffen header")?;
 
-        if raw[0..4] != EVAULT_MAGIC {
+        if raw[0..4] != FFEN_MAGIC {
             return Err(FfenError::InvalidFormat(
                 "invalid .ffen magic bytes".to_string(),
             ));
         }
 
         let version = raw[4];
-        if version != EVAULT_VERSION {
+        if version != FFEN_VERSION {
             return Err(FfenError::InvalidFormat(format!(
                 "unsupported .ffen vault version: {version}"
             )));
@@ -462,16 +437,16 @@ impl EvaultHeader {
     }
 }
 
-/// Reads and parses only the `EvaultHeader` from a file on disk.
-pub fn read_evault_header(path: &Path) -> Result<EvaultHeader> {
+/// Reads and parses only the `VaultHeader` from a file on disk.
+pub fn read_vault_header(path: &Path) -> Result<VaultHeader> {
     let mut reader = BufReader::with_capacity(64, File::open(path)?);
-    EvaultHeader::read_from(&mut reader)
+    VaultHeader::read_from(&mut reader)
 }
 
 /// Statistics returned after encrypting a stream or file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncryptStats {
-    pub header: EvaultHeader,
+    pub header: VaultHeader,
     pub plaintext_bytes: u64,
     pub ciphertext_bytes: u64,
     pub plaintext_sha256: [u8; 32],
@@ -481,7 +456,7 @@ pub struct EncryptStats {
 /// Statistics returned after decrypting or verifying a stream or file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecryptStats {
-    pub header: EvaultHeader,
+    pub header: VaultHeader,
     pub plaintext_bytes: u64,
     pub plaintext_sha256: [u8; 32],
 }
@@ -505,7 +480,7 @@ pub fn encrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
     chunk_size: u32,
     mut on_progress: F,
 ) -> Result<EncryptStats> {
-    let header = EvaultHeader::new(cipher, layer_kind, chunk_size, entry_id)?;
+    let header = VaultHeader::new(cipher, layer_kind, chunk_size, entry_id)?;
     let (header_raw, header_len) = header.to_stack_bytes()?;
     let header_bytes = &header_raw[..header_len];
     let aead = AeadCipher::new(cipher, key);
@@ -619,7 +594,7 @@ pub fn decrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
     key: &Key256,
     mut on_progress: F,
 ) -> Result<DecryptStats> {
-    let (header, header_raw, header_len) = EvaultHeader::read_from_with_bytes(reader)?;
+    let (header, header_raw, header_len) = VaultHeader::read_from_with_bytes(reader)?;
     let aead = AeadCipher::new(header.cipher, key);
     let max_ct_len = header.chunk_size as usize + AEAD_TAG_LEN;
 
@@ -733,27 +708,36 @@ pub fn encrypt_file(
     layer_kind: LayerKind,
     entry_id: Uuid,
 ) -> Result<EncryptStats> {
-    encrypt_file_with_cancel(src, dst, key, cipher, layer_kind, entry_id, None)
+    let work = output_workspace(dst)?;
+    let staged = work.path().join("encrypted");
+    let stats = encrypt_file_with_cancel(src, &staged, key, cipher, layer_kind, entry_id, None)?;
+    crate::secure_fs::publish_new(&staged, dst)?;
+    Ok(stats)
 }
 
 /// Decrypts `.ffen` file `src` into `dst`.
 ///
-/// Removes `dst` if decryption fails so partial unverified plaintext is not left behind.
+/// Uses private staging and never replaces `dst`; failures remove only staged plaintext.
 pub fn decrypt_file(src: &Path, dst: &Path, key: &Key256) -> Result<DecryptStats> {
-    let src_file = File::open(src)?;
-    let buf_cap = adaptive_io_buf_capacity(&src_file);
-    let mut reader = BufReader::with_capacity(buf_cap, src_file);
-    let mut writer = BufWriter::with_capacity(buf_cap, File::create(dst)?);
-    let res = (|| -> Result<DecryptStats> {
-        let stats = decrypt_stream(&mut reader, &mut writer, key, |_| {})?;
-        writer.flush()?;
-        Ok(stats)
-    })();
-    if res.is_err() {
-        drop(writer);
-        let _ = std::fs::remove_file(dst);
+    let work = output_workspace(dst)?;
+    let staged = work.path().join("plaintext");
+    let stats = decrypt_file_with_cancel(src, &staged, key, None)?;
+    crate::secure_fs::publish_new(&staged, dst)?;
+    Ok(stats)
+}
+
+fn output_workspace(dst: &Path) -> Result<crate::secure_fs::PrivateWorkspace> {
+    crate::secure_fs::reject_links(dst)?;
+    if std::fs::symlink_metadata(dst).is_ok() {
+        return Err(
+            io::Error::new(io::ErrorKind::AlreadyExists, "Destination already exists").into(),
+        );
     }
-    res
+    Ok(crate::secure_fs::PrivateWorkspace::new_in(
+        dst.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?)
 }
 
 /// Verifies a `.ffen` file on disk without writing plaintext output.
@@ -984,7 +968,7 @@ mod tests {
         )
         .expect("encrypt_stream should succeed");
 
-        assert_eq!(enc_stats.header.version, EVAULT_VERSION);
+        assert_eq!(enc_stats.header.version, FFEN_VERSION);
         assert_eq!(enc_stats.header.cipher, cipher);
         assert_eq!(enc_stats.header.layer_kind, layer);
         assert_eq!(enc_stats.header.chunk_size, chunk_size);
@@ -1234,7 +1218,7 @@ mod tests {
         )
         .unwrap();
 
-        let parsed_header = read_evault_header(&enc).unwrap();
+        let parsed_header = read_vault_header(&enc).unwrap();
         assert_eq!(parsed_header, enc_stats.header);
 
         let ver_stats = verify_file(&enc, &key).unwrap();

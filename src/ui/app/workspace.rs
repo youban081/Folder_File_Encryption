@@ -3,7 +3,8 @@
 use super::*;
 
 impl FfenApp {
-    pub(super) fn render_main_workspace(&mut self, ctx: &egui::Context) {
+    pub(super) fn render_main_workspace(&mut self, root_ui: &mut egui::Ui) {
+        let ctx = &root_ui.ctx().clone();
         let hovered_files: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .hovered_files
@@ -13,7 +14,7 @@ impl FfenApp {
         });
         let is_hovering = !hovered_files.is_empty();
 
-        egui::CentralPanel::default().show(ctx, |ui| match self.active_tab {
+        egui::CentralPanel::default().show(root_ui, |ui| match self.active_tab {
             AppTab::Workspace => {
                 ScrollArea::vertical()
                     .id_salt("main_workspace_scroll")
@@ -162,6 +163,10 @@ impl FfenApp {
         let lang = self.language;
         let pal = ThemePalette::for_ctx(ui.ctx());
         section_card(ui, |ui| {
+            ui.small(tr(lang,
+                "파일 내용 중심의 볼트입니다. ACL·xattr·소유권·하드링크 관계가 중요하면 원본을 보존하세요.",
+                "Content vault: keep originals if ACLs, xattrs, ownership or hardlink relationships matter.",
+                "内容を保護するボルトです。ACL・xattr・所有権・ハードリンク関係が必要なら元データを保持してください。"));
             // Output directory row
             ui.horizontal(|ui| {
                 ui.label(
@@ -378,7 +383,7 @@ impl FfenApp {
                     .clicked()
                 {
                     if let Some(vault_file) = rfd::FileDialog::new()
-                        .add_filter("ffen Vault", &["ffen", "evault"])
+                        .add_filter("ffen Vault", &["ffen"])
                         .pick_file()
                     {
                         self.send_command(WorkerCommand::DecryptVault {

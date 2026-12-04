@@ -10,8 +10,8 @@ impl FfenApp {
         let lang = self.language;
 
         // Dim background and absorb stray pointer clicks while modal is open.
-        let screen_rect = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("delete_original_modal_backdrop"))
+        let screen_rect = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("delete_original_modal_backdrop"))
             .order(egui::Order::Middle)
             .fixed_pos(screen_rect.min)
             .interactable(true)
@@ -53,7 +53,7 @@ impl FfenApp {
         }
 
         egui::Window::new(title)
-            .id(egui::Id::new("delete_original_modal_window"))
+            .id(egui::Id::unique("delete_original_modal_window"))
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
@@ -409,7 +409,7 @@ impl FfenApp {
             "Confirm Vault Deletion",
             "ボルトの削除確認",
         ))
-        .id(egui::Id::new("vault_delete_modal_window"))
+        .id(egui::Id::unique("vault_delete_modal_window"))
         .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
@@ -598,7 +598,7 @@ impl FfenApp {
                 preview.inspection.root_name
             );
             egui::Window::new(title)
-                .id(egui::Id::new("vault_preview_modal_window"))
+                .id(egui::Id::unique("vault_preview_modal_window"))
                 .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)

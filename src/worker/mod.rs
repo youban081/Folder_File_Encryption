@@ -50,7 +50,6 @@ const WATCH_MAX_STABILITY_RETRIES: u8 = 60;
 const IGNORED_EXTENSIONS: &[&str] = &[
     "ffen",
     "ffenp",
-    "evault",
     "enc",
     "tmp",
     "part",
@@ -136,6 +135,11 @@ pub enum WorkerCommand {
         src_path: PathBuf,
         dest_path: PathBuf,
     },
+    ImportAuthenticatedKeystoreBackup {
+        src_path: PathBuf,
+        dest_path: PathBuf,
+        master_password: String,
+    },
     SetAutoBackupDir {
         dir: Option<PathBuf>,
     },
@@ -152,7 +156,7 @@ pub enum WorkerCommand {
         encrypt_existing: bool,
     },
     StopWatchFolder,
-    /// Verifies AEAD integrity of every registered vault without emitting plaintext.
+    /// Verifies complete restoration of every registered vault in private temporary storage.
     VerifyAllVaults,
     /// Rotates all data keys of an existing vault by re-encrypting it into `output_dir`.
     ReencryptVault {
@@ -172,6 +176,41 @@ pub enum WorkerCommand {
         passphrase: String,
     },
     Shutdown,
+}
+
+impl WorkerCommand {
+    fn clear_secrets(&mut self) {
+        match self {
+            Self::InitializeKeystore {
+                master_password, ..
+            }
+            | Self::UnlockKeystore {
+                master_password, ..
+            }
+            | Self::ImportAuthenticatedKeystoreBackup {
+                master_password, ..
+            } => master_password.zeroize(),
+            Self::RecoverKeystore {
+                recovery_key,
+                new_master_password,
+                ..
+            } => {
+                recovery_key.zeroize();
+                new_master_password.zeroize();
+            }
+            Self::ChangeMasterPassword {
+                current_password,
+                new_password,
+            } => {
+                current_password.zeroize();
+                new_password.zeroize();
+            }
+            Self::RotateRecoveryKey { current_password } => current_password.zeroize(),
+            Self::EncryptStandaloneFile { passphrase, .. }
+            | Self::DecryptStandaloneFile { passphrase, .. } => passphrase.zeroize(),
+            _ => {}
+        }
+    }
 }
 
 impl std::fmt::Debug for WorkerCommand {
@@ -263,6 +302,16 @@ impl std::fmt::Debug for WorkerCommand {
             Self::ExportKeystoreBackup { dest_path } => f
                 .debug_struct("ExportKeystoreBackup")
                 .field("dest_path", dest_path)
+                .finish(),
+            Self::ImportAuthenticatedKeystoreBackup {
+                src_path,
+                dest_path,
+                ..
+            } => f
+                .debug_struct("ImportAuthenticatedKeystoreBackup")
+                .field("src_path", src_path)
+                .field("dest_path", dest_path)
+                .field("master_password", &"[REDACTED]")
                 .finish(),
             Self::ImportKeystoreBackup {
                 src_path,
@@ -462,7 +511,7 @@ impl WorkerHandle {
     /// If `on_event` is provided, it is invoked whenever a [`WorkerEvent`] is pushed to the
     /// event channel (e.g. to call `egui::Context::request_repaint()`).
     pub fn spawn(on_event: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
-        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<WorkerCommand>();
+        let (cmd_tx, cmd_rx) = crossbeam_channel::bounded::<WorkerCommand>(256);
         let (evt_tx, evt_rx) = crossbeam_channel::unbounded::<WorkerEvent>();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let worker_cancel_flag = Arc::clone(&cancel_flag);
@@ -498,9 +547,13 @@ impl WorkerHandle {
             self.lock_requested.store(true, Ordering::SeqCst);
             self.request_cancel();
         }
-        self.cmd_tx
-            .send(cmd)
-            .map_err(|e| FfenError::Channel(format!("Failed to send worker command: {e}")))
+        self.cmd_tx.try_send(cmd).map_err(|e| {
+            let mut rejected = e.into_inner();
+            rejected.clear_secrets();
+            FfenError::Channel(
+                "Worker queue is full or closed; retry after pending work completes".into(),
+            )
+        })
     }
 
     /// Attempts to receive the next [`WorkerEvent`] without blocking.
@@ -550,6 +603,11 @@ struct EventEmitter {
 
 impl EventEmitter {
     fn emit(&self, event: WorkerEvent) {
+        if self.evt_tx.len() >= 1024
+            && matches!(event, WorkerEvent::Progress(_) | WorkerEvent::Log { .. })
+        {
+            return;
+        }
         let _ = self.evt_tx.send(event);
         if let Some(cb) = &self.on_event {
             cb();
@@ -608,8 +666,6 @@ impl EventEmitter {
     }
 }
 
-#[cfg(test)]
-mod tests;
 mod watch;
 
 use watch::*;
@@ -622,6 +678,7 @@ struct WorkerState {
     cancel_flag: Arc<AtomicBool>,
     lock_requested: Arc<AtomicBool>,
     pending_deletions: HashMap<PathBuf, (pipeline::SourceSnapshot, PathBuf, [u8; 32])>,
+    watch_overflow: Arc<AtomicBool>,
 }
 
 impl WorkerState {
@@ -640,11 +697,15 @@ impl WorkerState {
             cancel_flag,
             lock_requested,
             pending_deletions: HashMap::new(),
+            watch_overflow: Arc::new(AtomicBool::new(false)),
         }
     }
 
     fn next_watch_delay(&self) -> Option<Duration> {
         let active = self.watcher.as_ref()?;
+        if self.watch_overflow.load(Ordering::Relaxed) {
+            return Some(WATCH_TICK);
+        }
         if active.pending.is_empty() {
             return None;
         }
@@ -669,6 +730,9 @@ impl WorkerState {
 
     fn run(&mut self, cmd_rx: Receiver<WorkerCommand>) {
         loop {
+            if self.finish_pending_lock(&cmd_rx) {
+                return;
+            }
             if let Some(delay) = self.next_watch_delay() {
                 let tick = after(delay);
                 select! {
@@ -725,40 +789,33 @@ impl WorkerState {
         }
     }
 
+    /// Acknowledge a lock only after cancelled commands have been discarded.
+    /// Returns true when shutdown was requested while draining the queue.
+    fn finish_pending_lock(&mut self, cmd_rx: &Receiver<WorkerCommand>) -> bool {
+        if self.lock_requested.swap(false, Ordering::SeqCst) {
+            while let Ok(mut queued) = cmd_rx.try_recv() {
+                if matches!(queued, WorkerCommand::Shutdown) {
+                    self.handle_shutdown();
+                    return true;
+                }
+                queued.clear_secrets();
+            }
+            self.lock_keystore(true);
+        }
+        false
+    }
+
     /// Handles a single [`WorkerCommand`]. Returns `true` when the worker loop should exit.
     fn handle_command(&mut self, mut cmd: WorkerCommand) -> bool {
         // A queued operation must not reset cancellation while an urgent lock is pending.
         if self.lock_requested.load(Ordering::SeqCst)
             && !matches!(cmd, WorkerCommand::LockKeystore | WorkerCommand::Shutdown)
         {
-            self.lock_keystore(false);
-            match &mut cmd {
-                WorkerCommand::InitializeKeystore {
-                    master_password, ..
-                }
-                | WorkerCommand::UnlockKeystore {
-                    master_password, ..
-                } => master_password.zeroize(),
-                WorkerCommand::RecoverKeystore {
-                    recovery_key,
-                    new_master_password,
-                    ..
-                } => {
-                    recovery_key.zeroize();
-                    new_master_password.zeroize();
-                }
-                WorkerCommand::ChangeMasterPassword {
-                    current_password,
-                    new_password,
-                } => {
-                    current_password.zeroize();
-                    new_password.zeroize();
-                }
-                WorkerCommand::RotateRecoveryKey { current_password } => current_password.zeroize(),
-                WorkerCommand::EncryptStandaloneFile { passphrase, .. }
-                | WorkerCommand::DecryptStandaloneFile { passphrase, .. } => passphrase.zeroize(),
-                _ => {}
-            }
+            // Drop keys immediately, but acknowledge only after the run loop has
+            // drained the cancelled queue. A premature Locked event could invite
+            // a new unlock command which that drain would then discard.
+            self.clear_keystore(false);
+            cmd.clear_secrets();
             self.emitter.log(
                 LogLevel::Warning,
                 "Queued operation cancelled because a lock is pending",
@@ -793,8 +850,11 @@ impl WorkerState {
                 false
             }
             WorkerCommand::LockKeystore => {
-                self.lock_requested.store(false, Ordering::SeqCst);
-                self.lock_keystore(true);
+                // Wake the run loop; only its priority path drains and acknowledges.
+                // A delayed token is harmless after the urgent path has completed.
+                if self.lock_requested.load(Ordering::SeqCst) {
+                    self.clear_keystore(false);
+                }
                 false
             }
             WorkerCommand::EncryptPaths {
@@ -873,6 +933,21 @@ impl WorkerState {
                 dest_path,
             } => {
                 self.handle_import_keystore_backup(src_path, dest_path);
+                false
+            }
+            WorkerCommand::ImportAuthenticatedKeystoreBackup {
+                src_path,
+                dest_path,
+                mut master_password,
+            } => {
+                match Keystore::import_backup_with_password(&src_path, &dest_path, &master_password)
+                {
+                    Ok(()) => self.emitter.emit(WorkerEvent::KeystoreImported),
+                    Err(e) => self
+                        .emitter
+                        .error(format!("Authenticated backup import failed: {e}")),
+                }
+                master_password.zeroize();
                 false
             }
             WorkerCommand::SetAutoBackupDir { dir } => {
@@ -1123,7 +1198,7 @@ impl WorkerState {
         }
     }
 
-    fn lock_keystore(&mut self, log_action: bool) {
+    fn clear_keystore(&mut self, log_action: bool) {
         self.pending_deletions.clear();
         if self.watcher.is_some() {
             self.stop_watcher(log_action);
@@ -1133,7 +1208,10 @@ impl WorkerState {
             ks.lock();
             drop(ks);
         }
+    }
 
+    fn lock_keystore(&mut self, log_action: bool) {
+        self.clear_keystore(log_action);
         if log_action {
             self.emitter.log(LogLevel::Info, "Keystore locked");
         }
@@ -1313,9 +1391,39 @@ impl WorkerState {
             );
             return;
         }
-        let dest = dir.join("keystore_auto_backup.ffen.db");
+        let dest = dir.join(format!(
+            "keystore_backup_{}_{}.ffen.db",
+            jiff::Timestamp::now().as_millisecond(),
+            Uuid::new_v4()
+        ));
         match ks.export_backup(&dest) {
             Ok(()) => {
+                // Keep independent generations so mistakes do not replace the last good backup.
+                if let Err(e) = ks.export_backup(&dir.join("keystore_auto_backup.ffen.db")) {
+                    self.emitter.log(
+                        LogLevel::Warning,
+                        format!(
+                            "Latest backup alias update failed; independent backup retained: {e}"
+                        ),
+                    );
+                }
+                let mut backups: Vec<_> = fs::read_dir(dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("keystore_backup_")
+                            && entry.path().extension().is_some_and(|e| e == "db")
+                    })
+                    .collect();
+                backups.sort_by_key(|entry| entry.file_name());
+                let excess = backups.len().saturating_sub(20);
+                for entry in backups.into_iter().take(excess) {
+                    let _ = fs::remove_file(entry.path());
+                }
                 self.emitter.log(
                     LogLevel::Info,
                     format!("Keystore 자동 백업 갱신 완료: {}", dest.display()),
@@ -1344,7 +1452,7 @@ impl WorkerState {
             return;
         }
 
-        match crate::crypto::read_evault_header(&new_path) {
+        match crate::crypto::read_vault_header(&new_path) {
             Ok(header) => {
                 if header.entry_id != vault_id {
                     self.emitter.error(format!(
@@ -1501,6 +1609,10 @@ impl WorkerState {
         let mut prompt_delete_paths: Vec<PathBuf> = Vec::new();
 
         for (idx, path) in paths.into_iter().enumerate() {
+            if self.emitter.evt_tx.len() >= 1024 {
+                self.emitter.error("Event queue capacity reached; remaining originals retained. Resume after reading results.");
+                break;
+            }
             self.pending_deletions.remove(&path);
             let label = format!(
                 "Encrypting ({}/{}): {}",
@@ -1624,6 +1736,13 @@ impl WorkerState {
                             "Vault changed after encryption; original retained".into(),
                         ));
                     }
+                    let ks = self.keystore.as_ref().ok_or(FfenError::KeystoreLocked)?;
+                    ks.verify_persisted()?;
+                    pipeline::verify_vault_deep(
+                        &vault_path,
+                        ks,
+                        Some(Arc::clone(&self.cancel_flag)),
+                    )?;
                     Ok(())
                 })
             {
@@ -1838,9 +1957,13 @@ impl WorkerState {
             self.stop_watcher(false);
         }
 
-        let (watch_tx, watch_rx) = crossbeam_channel::unbounded::<notify::Result<Event>>();
+        self.watch_overflow.store(false, Ordering::Relaxed);
+        let overflow = Arc::clone(&self.watch_overflow);
+        let (watch_tx, watch_rx) = crossbeam_channel::bounded::<notify::Result<Event>>(4096);
         let mut watcher = match notify::recommended_watcher(move |res| {
-            let _ = watch_tx.send(res);
+            if watch_tx.try_send(res).is_err() {
+                overflow.store(true, Ordering::Relaxed);
+            }
         }) {
             Ok(w) => w,
             Err(e) => {
@@ -1905,6 +2028,10 @@ impl WorkerState {
                             },
                         );
                         queued_existing += 1;
+                        if active.pending.len() >= 10_000 {
+                            self.watch_overflow.store(true, Ordering::Relaxed);
+                            break;
+                        }
                     }
                 }
             } else if let Ok(rd) = fs::read_dir(&watch_dir) {
@@ -1930,6 +2057,10 @@ impl WorkerState {
                             },
                         );
                         queued_existing += 1;
+                        if active.pending.len() >= 10_000 {
+                            self.watch_overflow.store(true, Ordering::Relaxed);
+                            break;
+                        }
                     }
                 }
             }
@@ -2004,6 +2135,10 @@ impl WorkerState {
                 .retain(|_, fp| now.duration_since(fp.processed_at) < WATCH_RECENT_COOLDOWN);
         }
         for raw_path in event.paths {
+            if active.pending.len() >= 10_000 && !active.pending.contains_key(&raw_path) {
+                self.watch_overflow.store(true, Ordering::Relaxed);
+                break;
+            }
             let already_pending = active.pending.contains_key(&raw_path);
             if !already_pending && should_ignore_watch_path(&raw_path, active) {
                 continue;
@@ -2045,6 +2180,11 @@ impl WorkerState {
     }
 
     fn process_ready_watch_items(&mut self) {
+        if self.watch_overflow.swap(false, Ordering::Relaxed) || self.emitter.evt_tx.len() >= 1024 {
+            self.stop_watcher(false);
+            self.emitter.error("Watch queue capacity reached. Originals retained. Restart with 'encrypt existing files' after reducing activity.");
+            return;
+        }
         if self.lock_requested.load(Ordering::SeqCst) {
             return;
         }
@@ -2294,3 +2434,6 @@ impl WorkerState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

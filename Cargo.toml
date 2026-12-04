@@ -2,7 +2,7 @@
 name = "ffen"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.95"
 license = "MIT"
 description = "Nested folder and file encryption tool with automatic key management"
 
@@ -22,21 +22,17 @@ name = "ffen"
 path = "src/main.rs"
 required-features = ["gui"]
 
-[[bin]]
-name = "ffen-cli"
-path = "src/bin/ffen-cli.rs"
-
 [dependencies]
-# GUI / OS integration (optional: disabled for headless CLI builds via `--no-default-features`)
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"], optional = true }
-egui = { version = "0.31", default-features = false, features = ["default_fonts"], optional = true }
-rfd = { version = "0.15", optional = true }
-tray-icon = { version = "0.19", optional = true }
+# GUI / OS integration; optional only for core-library testing.
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "clipboard"], optional = true }
+egui = { version = "0.38", default-features = false, features = ["default_fonts"], optional = true }
+rfd = { version = "0.18", optional = true }
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"], optional = true }
 notify-rust = { version = "4", optional = true }
 arboard = { version = "3", optional = true }
 
 # Automation / Threading
-notify = "7"
+notify = "9"
 rayon = "1.10"
 crossbeam-channel = "0.5"
 
@@ -60,6 +56,16 @@ hex = "0.4"
 jiff = { version = "0.2", features = ["serde"] }
 directories = "5"
 trash = "5.4.0"
+unicode-normalization = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Memory"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[patch.crates-io]
+ksni = { path = "vendor/ksni" }
 
 [profile.release]
 opt-level = 3

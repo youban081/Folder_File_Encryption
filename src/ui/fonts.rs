@@ -289,7 +289,7 @@ pub struct ThemePalette {
 
 impl ThemePalette {
     pub fn for_ctx(ctx: &egui::Context) -> Self {
-        if ctx.style().visuals.dark_mode {
+        if ctx.style_of(ctx.theme()).visuals.dark_mode {
             Self {
                 dark: true,
                 card_bg: Color32::from_rgb(22, 27, 37),
@@ -389,11 +389,11 @@ pub fn configure_theme_with_options(ctx: &egui::Context, theme: ThemeMode, font_
 
     ctx.set_visuals(visuals);
 
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.style_of(ctx.theme())).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
     style.spacing.window_margin = egui::Margin::same(14);
-    ctx.set_style(style);
+    ctx.set_style_of(ctx.theme(), style);
     // Apply linear, reversible UI/font scaling via `set_zoom_factor` alone (never mutate
     // `text_styles` cumulatively on top of zoom_factor).
     ctx.set_zoom_factor(scale);
@@ -502,7 +502,7 @@ mod tests {
     fn configure_theme_applies_dark_visuals_and_spacing() {
         let ctx = egui::Context::default();
         configure_theme(&ctx);
-        let style = ctx.style();
+        let style = ctx.style_of(ctx.theme());
         assert!(style.visuals.dark_mode);
         assert_eq!(style.spacing.item_spacing, egui::vec2(8.0, 8.0));
         assert_eq!(style.spacing.button_padding, egui::vec2(12.0, 6.0));

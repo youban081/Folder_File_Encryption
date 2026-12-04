@@ -42,9 +42,9 @@ impl FfenApp {
                         )
                         .on_hover_text(tr(
                             lang,
-                            "복호화 없이 등록된 모든 볼트의 AEAD 무결성을 일괄 점검합니다.",
-                            "Verify AEAD integrity of all registered vaults without decrypting to disk.",
-                            "復号せずに登録済み全ボルトのAEAD整合性を一括検証します。",
+                            "모든 내부 키·파일·해시를 검사합니다. 파일 평문은 디스크에 저장하지 않습니다.",
+                            "Verify every inner key, file and digest without saving file plaintext to disk.",
+                            "内部の鍵・ファイル・ハッシュをすべて検証します。ファイルの平文はディスクに保存しません。",
                         ))
                         .clicked()
                     {
@@ -331,7 +331,7 @@ impl FfenApp {
                                                 .clicked()
                                         {
                                             if let Some(new_path) = rfd::FileDialog::new()
-                                                .add_filter("ffen Vault", &["ffen", "evault"])
+                                                .add_filter("ffen Vault", &["ffen"])
                                                 .pick_file()
                                             {
                                                 relink_request = Some((vault_id, new_path));

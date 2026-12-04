@@ -96,7 +96,7 @@ struct CachedVaultEntry {
 }
 
 impl CachedVaultEntry {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     fn from_summary(vault: VaultSummary) -> Self {
         Self::from_summary_in(vault, Language::Korean)
     }
@@ -220,10 +220,23 @@ impl FfenApp {
         loaded_font: Option<String>,
         on_tray_event: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
-        let config_path = AppConfig::default_path();
-        let config = AppConfig::load(&config_path);
+        Self::new_with_storage(
+            worker,
+            loaded_font,
+            on_tray_event,
+            AppConfig::default_path(),
+            Keystore::default_path(),
+        )
+    }
 
-        let keystore_path = Keystore::default_path();
+    pub fn new_with_storage(
+        worker: WorkerHandle,
+        loaded_font: Option<String>,
+        on_tray_event: Option<Arc<dyn Fn() + Send + Sync>>,
+        config_path: PathBuf,
+        keystore_path: PathBuf,
+    ) -> Self {
+        let config = AppConfig::load(&config_path);
         let keystore_exists = Keystore::exists(&keystore_path);
         let delete_policy = config.effective_delete_policy();
         let watch_delete_policy = config.effective_watch_delete_policy();
@@ -369,7 +382,8 @@ impl FfenApp {
             auto_backup_dir: self.auto_backup_dir.clone(),
             auto_lock: self.auto_lock,
             minimize_to_tray_on_close: self.minimize_to_tray_on_close,
-            ..AppConfig::default()
+            // Preserve forward-compatible/reserved settings rather than silently resetting them.
+            ..AppConfig::load(&self.config_path)
         };
         if let Err(e) = cfg.save(&self.config_path) {
             let msg = match self.language {
@@ -469,6 +483,16 @@ impl FfenApp {
     }
 
     fn send_command(&mut self, cmd: WorkerCommand) {
+        if matches!(cmd, WorkerCommand::LockKeystore) {
+            // Hide secrets immediately; the worker cooperatively cancels and wipes its keys.
+            self.unlocked = false;
+            self.clear_vaults();
+            self.vault_preview = None;
+            self.pending_original_delete = None;
+            self.pending_vault_delete = None;
+            self.clear_password_change_inputs();
+            self.auth.on_locked();
+        }
         if let Err(e) = self.worker.send(cmd) {
             let msg = match self.language {
                 Language::Korean => format!("워커 명령 전송 실패: {e}"),
@@ -479,17 +503,18 @@ impl FfenApp {
         }
     }
 
-    fn render_header(&mut self, ctx: &egui::Context) {
+    fn render_header(&mut self, root_ui: &mut egui::Ui) {
+        let ctx = &root_ui.ctx().clone();
         let lang = self.language;
         let pal = ThemePalette::for_ctx(ctx);
-        egui::TopBottomPanel::top("header_bar")
+        egui::Panel::top("header_bar")
             .frame(
                 Frame::new()
                     .fill(pal.header_bg)
                     .stroke(Stroke::new(1.0_f32, pal.card_stroke))
                     .inner_margin(egui::Margin::symmetric(14, 10)),
             )
-            .show(ctx, |ui| {
+            .show(root_ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("ffen").size(22.0).strong().color(pal.accent));
                     ui.label(
@@ -595,17 +620,18 @@ impl FfenApp {
             });
     }
 
-    fn render_tab_bar(&mut self, ctx: &egui::Context) {
+    fn render_tab_bar(&mut self, root_ui: &mut egui::Ui) {
+        let ctx = &root_ui.ctx().clone();
         let lang = self.language;
         let pal = ThemePalette::for_ctx(ctx);
-        egui::TopBottomPanel::top("tab_bar")
+        egui::Panel::top("tab_bar")
             .frame(
                 Frame::new()
                     .fill(pal.inset_bg)
                     .stroke(Stroke::new(1.0_f32, pal.card_stroke))
                     .inner_margin(egui::Margin::symmetric(14, 6)),
             )
-            .show(ctx, |ui| {
+            .show(root_ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(
                         &mut self.active_tab,
@@ -649,21 +675,22 @@ impl FfenApp {
             });
     }
 
-    fn render_activity_log_panel(&mut self, ctx: &egui::Context) {
+    fn render_activity_log_panel(&mut self, root_ui: &mut egui::Ui) {
+        let ctx = &root_ui.ctx().clone();
         let lang = self.language;
         let pal = ThemePalette::for_ctx(ctx);
-        egui::TopBottomPanel::bottom("activity_log_panel")
+        egui::Panel::bottom("activity_log_panel")
             .resizable(true)
-            .default_height(145.0)
-            .min_height(95.0)
-            .max_height(320.0)
+            .default_size(145.0)
+            .min_size(95.0)
+            .max_size(320.0)
             .frame(
                 Frame::new()
                     .fill(pal.inset_bg)
                     .stroke(Stroke::new(1.0_f32, pal.card_stroke))
                     .inner_margin(egui::Margin::symmetric(14, 8)),
             )
-            .show(ctx, |ui| {
+            .show(root_ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
@@ -782,10 +809,16 @@ impl FfenApp {
 }
 
 impl eframe::App for FfenApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker_events();
         self.poll_tray_events(ctx);
         self.check_auto_lock(ctx);
+        if let Some(delay) = self.next_auto_lock_repaint() {
+            ctx.request_repaint_after(delay);
+        }
+    }
+    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &root_ui.ctx().clone();
         self.handle_dropped_files(ctx);
 
         if ctx.input(|i| i.viewport().close_requested())
@@ -850,6 +883,16 @@ impl eframe::App for FfenApp {
                             dest_path: self.keystore_path.clone(),
                         });
                     }
+                    AuthAction::ImportAuthenticatedBackup {
+                        src_path,
+                        master_password,
+                    } => {
+                        self.send_command(WorkerCommand::ImportAuthenticatedKeystoreBackup {
+                            src_path,
+                            dest_path: self.keystore_path.clone(),
+                            master_password,
+                        });
+                    }
                 }
             }
         } else {
@@ -878,10 +921,10 @@ impl eframe::App for FfenApp {
                     }
                 });
             }
-            self.render_header(ctx);
-            self.render_tab_bar(ctx);
-            self.render_activity_log_panel(ctx);
-            self.render_main_workspace(ctx);
+            self.render_header(root_ui);
+            self.render_tab_bar(root_ui);
+            self.render_activity_log_panel(root_ui);
+            self.render_main_workspace(root_ui);
         }
 
         // Only render modals while unlocked so the Recovery Key NEVER leaks over the lock screen.
@@ -959,8 +1002,8 @@ fn status_badge(ui: &mut egui::Ui, text: &str, fill: Color32, text_color: Color3
 }
 
 fn render_modal_backdrop(ctx: &egui::Context, id: &str) {
-    let screen_rect = ctx.screen_rect();
-    egui::Area::new(egui::Id::new(id))
+    let screen_rect = ctx.content_rect();
+    egui::Area::new(egui::Id::unique(id))
         .order(egui::Order::Middle)
         .fixed_pos(screen_rect.min)
         .interactable(true)
@@ -992,7 +1035,7 @@ fn is_vault_path(path: &Path) -> bool {
         && path
             .extension()
             .and_then(|e| e.to_str())
-            .map(|ext| ext.eq_ignore_ascii_case("ffen") || ext.eq_ignore_ascii_case("evault"))
+            .map(|ext| ext.eq_ignore_ascii_case("ffen"))
             .unwrap_or(false)
 }
 
@@ -1134,7 +1177,7 @@ mod tests {
     }
 
     #[test]
-    fn is_vault_path_recognizes_ffen_and_evault_files_only() {
+    fn is_vault_path_recognizes_only_ffen_files() {
         let dir = std::env::temp_dir().join(format!("ffen_app_vault_path_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -1152,7 +1195,7 @@ mod tests {
 
         assert!(is_vault_path(&ffen));
         assert!(is_vault_path(&ffen_upper));
-        assert!(is_vault_path(&evault));
+        assert!(!is_vault_path(&evault));
         assert!(!is_vault_path(&txt));
         assert!(!is_vault_path(&ffen_dir));
         assert!(!is_vault_path(&dir.join("missing.ffen")));
@@ -1266,6 +1309,14 @@ mod tests {
         assert!(app.pw_new.is_empty());
         assert!(app.pw_confirm.is_empty());
         assert!(app.rk_rotate_password.is_empty());
+        // Background work must not suppress the idle deadline or leave secrets visible.
+        app.busy = true;
+        app.unlocked = true;
+        app.last_activity = Instant::now() - Duration::from_secs(301);
+        app.pw_current = "temporary-secret".into();
+        app.check_auto_lock(&egui::Context::default());
+        assert!(!app.unlocked);
+        assert!(app.pw_current.is_empty());
     }
 
     #[test]
@@ -1300,12 +1351,13 @@ mod tests {
                 AppTab::Language,
             ] {
                 app.active_tab = tab;
-                let out = ctx.run(egui::RawInput::default(), |ctx| {
-                    app.render_header(ctx);
-                    app.render_tab_bar(ctx);
-                    app.render_activity_log_panel(ctx);
-                    app.render_main_workspace(ctx);
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    app.render_header(ui);
+                    app.render_tab_bar(ui);
+                    app.render_activity_log_panel(ui);
+                    app.render_main_workspace(ui);
                 });
+                out.textures_delta.clear();
                 assert!(!out.shapes.is_empty());
             }
 
@@ -1318,9 +1370,11 @@ mod tests {
                     paths: vec![dir.join("a.txt"), dir.clone()],
                     step,
                 });
-                let out = ctx.run(egui::RawInput::default(), |ctx| {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let ctx = &ui.ctx().clone();
                     app.render_delete_original_modal(ctx);
                 });
+                out.textures_delta.clear();
                 assert!(!out.shapes.is_empty());
             }
             app.pending_original_delete = None;
@@ -1332,9 +1386,11 @@ mod tests {
                 vault_path: Some(dir.join("project_a.ffen")),
                 file_exists: true,
             });
-            let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = &ui.ctx().clone();
                 app.render_vault_delete_modal(ctx);
             });
+            out.textures_delta.clear();
             assert!(!out.shapes.is_empty());
             app.pending_vault_delete = None;
 
@@ -1363,9 +1419,11 @@ mod tests {
                 selected,
                 search: String::new(),
             });
-            let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = &ui.ctx().clone();
                 app.render_vault_preview_modal(ctx);
             });
+            out.textures_delta.clear();
             assert!(!out.shapes.is_empty());
         }
 

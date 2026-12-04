@@ -6,10 +6,14 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  validate:
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: validate
     name: Build Release (${{ matrix.target_name }})
     strategy:
       fail-fast: false
@@ -27,53 +31,99 @@ jobs:
           - os: macos-latest
             target_name: macos-aarch64
             ext: ""
-          - os: macos-13
+          - os: macos-15-intel
             target_name: macos-x86_64
             ext: ""
     runs-on: ${{ matrix.os }}
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      HAS_WINDOWS_CERT: ${{ secrets.WINDOWS_SIGN_CERT_BASE64 != '' }}
+      HAS_MACOS_CERT: ${{ secrets.MACOS_SIGN_CERT_BASE64 != '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Install Linux system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libgtk-3-dev libayatana-appindicator3-dev libxdo-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxkbcommon-dev libssl-dev pkg-config
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build release binaries
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
+      - name: Build GUI release
+        run: cargo build --locked --release --bin ffen
+      - name: Bundle dependency licenses and font notices
+        shell: pwsh
         run: |
-          cargo build --locked --release --bin ffen
-          cargo build --locked --release --no-default-features --bin ffen-cli
+          cargo metadata --locked --format-version 1 | Set-Content -Encoding utf8 "$env:RUNNER_TEMP/ffen-metadata.json"
+          python scripts/package_licenses.py "$env:RUNNER_TEMP/ffen-metadata.json" dist/licenses
       - name: Optional Windows Authenticode signing
-        if: runner.os == 'Windows' && env.WINDOWS_SIGN_CERT_BASE64 != ''
+        if: runner.os == 'Windows' && env.HAS_WINDOWS_CERT == 'true'
         env:
           WINDOWS_SIGN_CERT_BASE64: ${{ secrets.WINDOWS_SIGN_CERT_BASE64 }}
           WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
         shell: pwsh
         run: |
           $certPath = "$env:RUNNER_TEMP\codesign.pfx"
-          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_CERT_BASE64))
-          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Select-Object -Last 1
-          foreach ($bin in @("target\release\ffen.exe", "target\release\ffen-cli.exe")) {
-            & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $certPath /p $env:WINDOWS_SIGN_CERT_PASSWORD $bin
-          }
-          Remove-Item $certPath -Force
+          try {
+            [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_CERT_BASE64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Select-Object -Last 1
+            if (-not $signtool) { throw 'signtool not found' }
+            foreach ($bin in @("target\release\ffen.exe")) {
+              & $signtool.FullName sign /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 /f $certPath /p $env:WINDOWS_SIGN_CERT_PASSWORD $bin
+              if ($LASTEXITCODE -ne 0) { throw 'Authenticode signing failed' }
+              & $signtool.FullName verify /pa $bin
+              if ($LASTEXITCODE -ne 0) { throw 'Authenticode verification failed' }
+            }
+          } finally { if (Test-Path -LiteralPath $certPath) { Remove-Item -LiteralPath $certPath } }
+      - name: Optional macOS signing and notarization
+        if: runner.os == 'macOS' && env.HAS_MACOS_CERT == 'true'
+        env:
+          CERT: ${{ secrets.MACOS_SIGN_CERT_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_SIGN_CERT_PASSWORD }}
+          IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          cert="$RUNNER_TEMP/ffen-sign.p12"
+          keychain="$RUNNER_TEMP/ffen-sign.keychain-db"
+          notary="$RUNNER_TEMP/ffen-notary.p8"
+          keychain_password="$(openssl rand -hex 32)"
+          trap 'rm -f "$cert" "$notary"; security delete-keychain "$keychain" 2>/dev/null || true' EXIT
+          printf '%s' "$CERT" | base64 --decode > "$cert"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$cert" -P "$CERT_PASSWORD" -k "$keychain" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
+          mkdir -p "$RUNNER_TEMP/ffen-notary-binaries"
+          for bin in ffen; do
+            codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$IDENTITY" "target/release/$bin"
+            codesign --verify --strict "target/release/$bin"
+            cp "target/release/$bin" "$RUNNER_TEMP/ffen-notary-binaries/"
+          done
+          if [ -n "$NOTARY_KEY" ]; then
+            printf '%s' "$NOTARY_KEY" | base64 --decode > "$notary"
+            ditto -c -k "$RUNNER_TEMP/ffen-notary-binaries" "$RUNNER_TEMP/ffen-notary.zip"
+            xcrun notarytool submit "$RUNNER_TEMP/ffen-notary.zip" --key "$notary" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait
+          fi
       - name: Package release archive
         shell: bash
         run: |
           mkdir -p dist
           cp "target/release/ffen${{ matrix.ext }}" dist/
-          cp "target/release/ffen-cli${{ matrix.ext }}" dist/
-          cp README.md LICENSE SECURITY.md CHANGELOG.md dist/
+          cp README.md README.en.md README.ja.md LICENSE dist/
           if [ "${{ runner.os }}" = "Windows" ]; then
-            powershell -Command "Compress-Archive -Path dist/* -DestinationPath ffen-${{ github.ref_name }}-${{ matrix.target_name }}.zip"
+            powershell -Command 'Compress-Archive -Path dist/* -DestinationPath ("ffen-" + $env:RELEASE_TAG + "-${{ matrix.target_name }}.zip")'
           else
-            tar -czf "ffen-${{ github.ref_name }}-${{ matrix.target_name }}.tar.gz" -C dist .
+            tar -czf "ffen-${RELEASE_TAG}-${{ matrix.target_name }}.tar.gz" -C dist .
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: release-${{ matrix.target_name }}
           path: |
@@ -84,8 +134,10 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: artifacts
           merge-multiple: true
@@ -93,7 +145,7 @@ jobs:
         working-directory: artifacts
         run: sha256sum ffen-* > SHA256SUMS.txt
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: artifacts/*
           generate_release_notes: true

@@ -52,6 +52,47 @@ pub(super) fn ensure_sufficient_disk_space(
     Ok(())
 }
 
+fn check_encryption_space(output: &Path, estimate: u64) -> Result<()> {
+    let staging = crate::secure_fs::workspace_root();
+    let staging_estimate = estimate.saturating_mul(3);
+    ensure_sufficient_disk_space(
+        &staging,
+        staging_estimate,
+        "temporary verification workspace",
+    )?;
+    ensure_sufficient_disk_space(output, estimate, "encrypted output")?;
+    let existing = |p: &Path| {
+        p.ancestors()
+            .find(|a| a.exists())
+            .and_then(|a| fs::canonicalize(a).ok())
+    };
+    if let (Some(a), Some(b)) = (existing(&staging), existing(output)) {
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&a)?.dev() == fs::metadata(&b)?.dev()
+        };
+        #[cfg(windows)]
+        let same = a
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            == b.components()
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().to_lowercase());
+        #[cfg(not(any(unix, windows)))]
+        let same = false;
+        if same {
+            ensure_sufficient_disk_space(
+                &staging,
+                staging_estimate.saturating_add(estimate),
+                "shared staging/output filesystem",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Auto-dispatches encryption based on whether `src` is a file (2-layer) or directory (3-layer).
 pub fn encrypt_path(
     src: &Path,
@@ -105,6 +146,12 @@ pub fn encrypt_single_file(
     }
 
     let initial_snapshot = snapshot_single_file_with_cancel(src, options.cancel.as_deref())?;
+    let source_metadata = FileMetadata::capture(src)?;
+    if initial_snapshot.size > MAX_VAULT_BYTES {
+        return Err(FfenError::InvalidPath(
+            "Source exceeds logical vault size limit".into(),
+        ));
+    }
 
     let original_name = extract_utf8_file_name(src)?;
     validate_single_name(&original_name)?;
@@ -122,13 +169,7 @@ pub fn encrypt_single_file(
     let estimated_vault = src_size
         .saturating_add(src_size / 16)
         .saturating_add(overhead);
-    let staging_root = crate::secure_fs::workspace_root();
-    ensure_sufficient_disk_space(
-        &staging_root,
-        estimated_vault,
-        "temporary staging directory",
-    )?;
-    ensure_sufficient_disk_space(output_dir, estimated_vault, "output directory")?;
+    check_encryption_space(output_dir, estimated_vault)?;
 
     // Pre-create FolderContainer key (DEK_1) and File key (FEK_1) in memory only;
     // persist atomically ONLY after encryption and verification succeed so failures/cancellations
@@ -251,6 +292,7 @@ pub fn encrypt_single_file(
             rel_path: original_name.clone(),
             plaintext_size: file_stats.plaintext_bytes,
             plaintext_sha256: file_sha256_hex.clone(),
+            metadata: Some(source_metadata),
         }],
         empty_dirs: Vec::new(),
     };
@@ -344,10 +386,15 @@ pub fn encrypt_single_file(
         Some(vault_path.to_string_lossy().into_owned()),
         vec![file_id],
     )?;
+    if let Err(e) = verify_vault_deep(tmp_vault.path(), keystore, options.cancel.clone()) {
+        keystore.remove_records_unsaved(&created_ids);
+        return Err(e);
+    }
     if let Err(e) = keystore.save() {
         keystore.remove_records_unsaved(&created_ids);
         return Err(e);
     }
+    keystore.verify_persisted()?;
 
     if let Err(e) = crate::secure_fs::publish_new(tmp_vault.path(), &vault_path) {
         let _ = keystore.delete_vault_record(folder_id);
@@ -396,6 +443,7 @@ pub fn encrypt_folder(
     progress: Option<ProgressCallback>,
 ) -> Result<EncryptResult> {
     check_cancelled(&options.cancel)?;
+    crate::secure_fs::reject_unpreserved_streams(src)?;
 
     if !src.is_dir() || is_reparse_point_or_symlink(&fs::symlink_metadata(src)?) {
         return Err(FfenError::InvalidPath(format!(
@@ -421,6 +469,7 @@ pub fn encrypt_folder(
     let mut candidate_dirs: Vec<(PathBuf, String)> = Vec::new();
     let mut non_empty_dirs: HashSet<PathBuf> = HashSet::new();
     let mut initial_snapshot: FolderSnapshot = FolderSnapshot::new();
+    let mut portable_paths = PortablePaths::default();
 
     for entry in WalkDir::new(src) {
         check_cancelled(&options.cancel)?;
@@ -447,6 +496,8 @@ pub fn encrypt_folder(
             ));
         }
         if ft.is_file() {
+            crate::secure_fs::reject_unpreserved_streams(entry_path)?;
+            portable_paths.insert(&normalize_relative_path(rel)?, true)?;
             let meta = entry.metadata()?;
             initial_snapshot.insert(
                 rel.to_path_buf(),
@@ -460,6 +511,8 @@ pub fn encrypt_folder(
             let file_name = extract_utf8_file_name(entry_path)?;
             discovered_files.push((entry_path.to_path_buf(), rel_norm, file_name));
         } else if ft.is_dir() {
+            crate::secure_fs::reject_unpreserved_streams(entry_path)?;
+            portable_paths.insert(&normalize_relative_path(rel)?, false)?;
             initial_snapshot.insert(rel.to_path_buf(), DirEntrySnapshot::Dir);
             let rel_norm = normalize_relative_path(rel)?;
             candidate_dirs.push((entry_path.to_path_buf(), rel_norm));
@@ -468,6 +521,11 @@ pub fn encrypt_folder(
                 "Unsupported source entry: {}",
                 entry_path.display()
             )));
+        }
+        if initial_snapshot.len() >= MAX_ARCHIVE_ENTRIES - 1 {
+            return Err(FfenError::InvalidPath(
+                "Too many source entries; original retained".into(),
+            ));
         }
     }
 
@@ -501,22 +559,17 @@ pub fn encrypt_folder(
             DirEntrySnapshot::Dir | DirEntrySnapshot::Other => 0,
         })
         .fold(0u64, |acc, n| acc.saturating_add(n));
+    if total_plaintext_bytes > MAX_VAULT_BYTES {
+        return Err(FfenError::InvalidPath(
+            "Source exceeds logical vault size limit".into(),
+        ));
+    }
     let overhead = 2 * 1024 * 1024;
     // Staging holds Layer 1 `.enc` files + Layer 2 inner `.ffen` simultaneously; output holds Layer 3 `.ffen`.
-    let estimated_staging = total_plaintext_bytes
-        .saturating_mul(2)
-        .saturating_add(total_plaintext_bytes / 8)
-        .saturating_add(overhead);
     let estimated_output = total_plaintext_bytes
         .saturating_add(total_plaintext_bytes / 16)
         .saturating_add(overhead);
-    let staging_root = crate::secure_fs::workspace_root();
-    ensure_sufficient_disk_space(
-        &staging_root,
-        estimated_staging,
-        "temporary staging directory",
-    )?;
-    ensure_sufficient_disk_space(output_dir, estimated_output, "output directory")?;
+    check_encryption_space(output_dir, estimated_output)?;
 
     // Step 2: Pre-create OuterWrapper (DEK_outer), Folder (DEK_1), and per-file (FEK_i) keys
     // in a single batch and persist once BEFORE any ciphertext is written.
@@ -629,6 +682,7 @@ pub fn encrypt_folder(
         nonce_hex: String,
         plaintext_bytes: u64,
         plaintext_sha256_hex: String,
+        metadata: FileMetadata,
     }
 
     let encrypted_files_res: Result<Vec<EncryptedFileOutput>> = file_tasks
@@ -637,6 +691,7 @@ pub fn encrypt_folder(
             check_cancelled(&options.cancel)?;
 
             let enc_filename = format!("{}.enc", task.file_id);
+            let metadata = FileMetadata::capture(&task.abs_path)?;
             let src_file = File::open(&task.abs_path)?;
             let src_len = src_file.metadata()?.len();
 
@@ -721,6 +776,7 @@ pub fn encrypt_folder(
                 nonce_hex: hex::encode(&stats.header.base_nonce),
                 plaintext_bytes: stats.plaintext_bytes,
                 plaintext_sha256_hex: hex::encode(stats.plaintext_sha256),
+                metadata,
             })
         })
         .collect::<Result<Vec<_>>>();
@@ -760,6 +816,7 @@ pub fn encrypt_folder(
             rel_path: item.rel_path.clone(),
             plaintext_size: item.plaintext_bytes,
             plaintext_sha256: item.plaintext_sha256_hex.clone(),
+            metadata: Some(item.metadata.clone()),
         });
         match &item.payload {
             EncryptedPayload::Disk(path) => {
@@ -939,10 +996,15 @@ pub fn encrypt_folder(
         vec![folder_id],
     )?;
 
+    if let Err(e) = verify_vault_deep(tmp_vault.path(), keystore, options.cancel.clone()) {
+        keystore.remove_records_unsaved(&generated_ids);
+        return Err(e);
+    }
     if let Err(e) = keystore.save() {
         keystore.remove_records_unsaved(&generated_ids);
         return Err(e);
     }
+    keystore.verify_persisted()?;
 
     if let Err(e) = crate::secure_fs::publish_new(tmp_vault.path(), &vault_path) {
         let _ = keystore.delete_vault_record(outer_id);

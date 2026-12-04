@@ -75,6 +75,15 @@ pub fn secure_wipe_path(path: &Path) -> Result<()> {
     }
 
     if meta.is_dir() {
+        // Refuse unsupported files before any member of the selected tree is overwritten.
+        for entry in WalkDir::new(path) {
+            let entry = entry?;
+            crate::secure_fs::reject_unpreserved_streams(entry.path())?;
+            if entry.file_type().is_file() {
+                crate::secure_fs::reject_unpreserved_streams(entry.path())?;
+                crate::secure_fs::require_single_link(&File::open(entry.path())?)?;
+            }
+        }
         let mut wipe_buf = vec![0u8; 64 * 1024];
         for entry in WalkDir::new(path).contents_first(true) {
             let entry = entry.map_err(|e| FfenError::Other(format!("WalkDir error: {e}")))?;
@@ -119,6 +128,11 @@ pub(super) fn secure_wipe_regular_file(
             &fetched_meta
         }
     };
+    crate::secure_fs::reject_unpreserved_streams(path)?;
+    // Inspect a live handle before changing permissions or overwriting any bytes.
+    let probe = File::open(path)?;
+    crate::secure_fs::require_single_link(&probe)?;
+    drop(probe);
     let len = meta.len();
     if len > 0 {
         // Clear read-only attribute if present so overwriting can succeed.
@@ -134,13 +148,31 @@ pub(super) fn secure_wipe_regular_file(
             })?;
         }
 
-        let mut file = OpenOptions::new().write(true).open(path).map_err(|e| {
+        let mut options = OpenOptions::new();
+        options.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(0).custom_flags(0x00200000);
+        }
+        let mut file = options.open(path).map_err(|e| {
             FfenError::Other(format!(
                 "보안 삭제 실패 (덮어쓰기용 파일 열기 불가, 일반 삭제로 전환하지 않음) '{}': {e}",
                 path.display()
             ))
         })?;
 
+        crate::secure_fs::require_single_link(&file)?;
+        if file.metadata()?.len() != len {
+            return Err(FfenError::Other(
+                "Secure wipe refused: source changed".into(),
+            ));
+        }
         let overwrite_res: io::Result<()> = (|| {
             let mut rng = rand::rngs::OsRng;
 
@@ -264,6 +296,7 @@ pub(super) fn snapshot_single_file_with_cancel(
     path: &Path,
     cancel: Option<&AtomicBool>,
 ) -> Result<FileSnapshot> {
+    crate::secure_fs::reject_unpreserved_streams(path)?;
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() || is_reparse_point_or_symlink(&meta) {
         return Err(FfenError::InvalidPath(format!(
@@ -317,6 +350,7 @@ pub(super) fn snapshot_folder_with_cancel(
     root: &Path,
     cancel: Option<&AtomicBool>,
 ) -> Result<FolderSnapshot> {
+    crate::secure_fs::reject_unpreserved_streams(root)?;
     let mut snap = FolderSnapshot::new();
     for entry in WalkDir::new(root) {
         let entry = entry?;
@@ -329,6 +363,7 @@ pub(super) fn snapshot_folder_with_cancel(
         }
         let ft = entry.file_type();
         let item = if ft.is_file() {
+            crate::secure_fs::reject_unpreserved_streams(entry_path)?;
             let meta = entry.metadata()?;
             DirEntrySnapshot::File {
                 size: meta.len(),
@@ -336,6 +371,7 @@ pub(super) fn snapshot_folder_with_cancel(
                 sha256: hash_file_with_cancel(entry_path, cancel)?,
             }
         } else if ft.is_dir() {
+            crate::secure_fs::reject_unpreserved_streams(entry_path)?;
             DirEntrySnapshot::Dir
         } else {
             DirEntrySnapshot::Other

@@ -158,7 +158,12 @@ pub(super) fn pack_and_encrypt_tar<M: Serialize>(
     compress: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<crypto::EncryptStats> {
-    let manifest_bytes = serde_json::to_vec_pretty(manifest)?;
+    let manifest_bytes = serde_json::to_vec(manifest)?;
+    if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES || files.len() >= MAX_ARCHIVE_ENTRIES {
+        return Err(FfenError::InvalidFormat(
+            "Vault exceeds manifest or entry limit; original retained".into(),
+        ));
+    }
     let mut dst_writer = BufWriter::with_capacity(256 * 1024, create_private_file(dst_path)?);
     let (pipe_writer, mut pipe_reader) = memory_pipe(STREAM_PIPE_CAPACITY);
 
@@ -410,11 +415,11 @@ fn read_single_tar_entry_raw<R: Read>(
     target_name: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>> {
-    const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
     let mut archive = tar::Archive::new(reader);
-    for entry_res in archive
+    if let Some(entry_res) = archive
         .entries()
         .map_err(|e| FfenError::Archive(format!("Failed to read tar entries: {e}")))?
+        .next()
     {
         if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return Err(FfenError::Cancelled);
@@ -444,6 +449,9 @@ fn read_single_tar_entry_raw<R: Read>(
             entry.read_to_end(&mut buf)?;
             return Ok(buf);
         }
+        return Err(FfenError::InvalidFormat(
+            "Manifest must be the first archive entry".into(),
+        ));
     }
     Err(FfenError::InvalidFormat(format!(
         "Missing {target_name} inside vault tar archive"
@@ -472,7 +480,7 @@ fn unpack_tar_flat_buf_reader<R: io::BufRead>(
 /// Unpacks a flat tar archive stream (containing only single-level regular files such as manifests
 /// and UUID-named `.enc`/`.ffen` files) into `dst_dir` (or in-memory for small entries when
 /// `allow_inmem` is `true`), rejecting any path traversal or nested paths.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub(super) fn unpack_tar_flat_reader<R: Read>(
     reader: &mut R,
     dst_dir: &Path,
@@ -494,6 +502,7 @@ fn unpack_tar_flat_reader_inner<R: Read>(
     let mut seen_entries_lower: HashSet<String> = HashSet::new();
     let mut entry_count: usize = 0;
     let mut inmem_used: u64 = 0;
+    let mut total_unpacked: u64 = 0;
 
     for entry_res in archive
         .entries()
@@ -526,6 +535,17 @@ fn unpack_tar_flat_reader_inner<R: Read>(
             FfenError::Archive("Non-UTF-8 entry name inside vault tar archive".to_string())
         })?;
         validate_single_name(name)?;
+        if (name == FOLDER_MANIFEST_FILENAME || name == OUTER_MANIFEST_FILENAME)
+            && entry_size > MAX_MANIFEST_BYTES
+        {
+            return Err(FfenError::InvalidFormat(
+                "Manifest exceeds maximum size".into(),
+            ));
+        }
+        total_unpacked = total_unpacked
+            .checked_add(entry_size)
+            .filter(|n| *n <= MAX_VAULT_BYTES)
+            .ok_or_else(|| FfenError::Archive("Archive exceeds logical size limit".into()))?;
         if !seen_entries_lower.insert(name.to_lowercase()) {
             return Err(FfenError::Archive(format!(
                 "Duplicate or case-colliding entry '{name}' inside vault tar archive"
@@ -549,6 +569,11 @@ fn unpack_tar_flat_reader_inner<R: Read>(
             in_memory.insert(name_owned, buf);
         } else {
             let out_path = dst_dir.join(name);
+            ensure_sufficient_disk_space(
+                dst_dir,
+                entry_size.saturating_add(1024 * 1024),
+                "archive workspace",
+            )?;
             let mut out_file = create_private_file(&out_path)?;
             loop {
                 if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
@@ -614,6 +639,7 @@ pub(super) fn validate_single_name(name: &str) -> Result<()> {
         || name.contains('/')
         || name.contains('\\')
         || name.contains(':')
+        || name.contains(['<', '>', '"', '|', '?', '*'])
         || name.chars().any(|c| c.is_control())
     {
         return Err(FfenError::InvalidPath(format!(
@@ -670,12 +696,25 @@ pub(super) fn is_windows_reserved_device_name(name: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "COM¹"
+            | "COM²"
+            | "COM³"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
+            | "CONIN$"
+            | "CONOUT$"
     )
 }
 
 /// Validates a manifest relative path (normalized with `/` separators) against path traversal,
 /// absolute paths, drive prefixes, and empty segments.
 pub(super) fn validate_relative_path(rel: &str) -> Result<PathBuf> {
+    if rel.split('/').count() > MAX_PATH_DEPTH || rel.len() > 32 * 1024 {
+        return Err(FfenError::InvalidPath(
+            "Path exceeds supported depth or length".into(),
+        ));
+    }
     if rel.is_empty() || rel.contains('\0') || rel.contains('\\') || rel.starts_with('/') {
         return Err(FfenError::InvalidPath(format!(
             "Unsafe relative path in manifest: '{rel}'"
@@ -694,6 +733,94 @@ pub(super) fn validate_relative_path(rel: &str) -> Result<PathBuf> {
         ));
     }
     Ok(out)
+}
+
+#[derive(Default)]
+pub(super) struct PortablePaths {
+    components: HashMap<String, String>,
+    files: HashSet<String>,
+    dirs: HashSet<String>,
+}
+
+impl PortablePaths {
+    pub(super) fn insert(&mut self, path: &str, is_file: bool) -> Result<()> {
+        use unicode_normalization::UnicodeNormalization;
+        validate_relative_path(path)?;
+        let segments: Vec<_> = path.split('/').collect();
+        for index in 1..=segments.len() {
+            let prefix = segments[..index].join("/");
+            let key = prefix.nfc().collect::<String>().to_lowercase();
+            if let Some(existing) = self.components.get(&key) {
+                if existing != &prefix {
+                    return Err(FfenError::InvalidPath(format!(
+                        "Case or Unicode path collision: '{existing}' and '{prefix}'"
+                    )));
+                }
+            } else {
+                self.components.insert(key.clone(), prefix);
+            }
+            if index < segments.len() || !is_file {
+                if self.files.contains(&key) {
+                    return Err(FfenError::InvalidPath(
+                        "File/directory path collision".into(),
+                    ));
+                }
+                self.dirs.insert(key);
+            } else if self.dirs.contains(&key) || !self.files.insert(key) {
+                return Err(FfenError::InvalidPath(
+                    "Duplicate or conflicting file path".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn validate_manifest(manifest: &FolderManifest) -> Result<()> {
+    if manifest.version != MANIFEST_VERSION
+        || manifest
+            .entries
+            .len()
+            .saturating_add(manifest.empty_dirs.len())
+            >= MAX_ARCHIVE_ENTRIES
+    {
+        return Err(FfenError::InvalidFormat(
+            "Unsupported manifest version or entry count".into(),
+        ));
+    }
+    validate_single_name(&manifest.root_name)?;
+    if manifest.is_single_file && (manifest.entries.len() != 1 || !manifest.empty_dirs.is_empty()) {
+        return Err(FfenError::InvalidFormat(
+            "Single-file manifest must contain exactly one file".into(),
+        ));
+    }
+    let mut paths = PortablePaths::default();
+    let mut ids = HashSet::new();
+    let mut names = HashSet::new();
+    let mut total = 0u64;
+    for entry in &manifest.entries {
+        if let Some(metadata) = &entry.metadata {
+            metadata.modified_time()?;
+        }
+        paths.insert(&entry.rel_path, true)?;
+        validate_single_name(&entry.enc_filename)?;
+        if !ids.insert(entry.entry_id) || !names.insert(entry.enc_filename.to_lowercase()) {
+            return Err(FfenError::InvalidFormat(
+                "Duplicate encrypted file reference".into(),
+            ));
+        }
+        if entry.plaintext_sha256.len() != 64 || hex::decode(&entry.plaintext_sha256).is_err() {
+            return Err(FfenError::InvalidFormat("Invalid plaintext digest".into()));
+        }
+        total = total
+            .checked_add(entry.plaintext_size)
+            .filter(|n| *n <= MAX_VAULT_BYTES)
+            .ok_or_else(|| FfenError::InvalidFormat("Vault exceeds logical size limit".into()))?;
+    }
+    for dir in &manifest.empty_dirs {
+        paths.insert(dir, false)?;
+    }
+    Ok(())
 }
 
 pub(super) fn sanitize_filename_stem(stem: &str) -> String {

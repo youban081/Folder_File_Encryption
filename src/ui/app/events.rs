@@ -323,8 +323,8 @@ impl FfenApp {
             return;
         }
 
-        // Do not auto-lock while an active encryption/decryption/verification task is running.
-        if self.unlocked && !self.busy {
+        // Idle locking also cancels active work; background progress is not user activity.
+        if self.unlocked {
             if let Some(limit) = self.auto_lock.duration() {
                 if self.last_activity.elapsed() >= limit {
                     let label = self.auto_lock.label_in(self.language);
@@ -352,7 +352,7 @@ impl FfenApp {
             i.raw
                 .dropped_files
                 .iter()
-                .filter_map(|f| f.path.clone())
+                .map(|f| f.path().to_path_buf())
                 .collect()
         });
 

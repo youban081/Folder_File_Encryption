@@ -260,10 +260,13 @@ pub struct AppConfig {
     pub output_dir: Option<PathBuf>,
     pub watch_dir: Option<PathBuf>,
     #[serde(default)]
+    /// Reserved compatibility field; currently only `watch_dir` is watched.
     pub watch_extra_dirs: Vec<PathBuf>,
     #[serde(default)]
+    /// Reserved compatibility field; not an active exclusion policy.
     pub watch_ignore_patterns: Vec<String>,
     #[serde(default = "default_true")]
+    /// Reserved compatibility field, retained when saving existing configurations.
     pub watch_ignore_hidden: bool,
     #[serde(default)]
     pub compress_vaults: bool,

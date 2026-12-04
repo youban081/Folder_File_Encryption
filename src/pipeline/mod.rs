@@ -41,6 +41,9 @@ const PROGRESS_THROTTLE_MS: u64 = 50;
 const SMALL_FILE_INMEM_LIMIT: u64 = 64 * 1024;
 const INMEM_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 1_000_000;
+const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_VAULT_BYTES: u64 = 1024 * 1024 * 1024 * 1024; // 1 TiB logical content per vault.
+const MAX_PATH_DEPTH: usize = 128;
 
 mod archive;
 mod decrypt;
@@ -48,9 +51,6 @@ mod encrypt;
 mod maintenance;
 mod standalone;
 mod wipe;
-
-#[cfg(test)]
-mod tests;
 
 use archive::*;
 use wipe::*;
@@ -98,14 +98,7 @@ impl Drop for TempFileGuard {
 /// Creates a new file with restrictive permissions (`0o600` on Unix) so temporary or vault files
 /// are not world-readable on multi-user systems.
 fn create_private_file(path: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)
+    crate::secure_fs::create_private_file(path)
 }
 
 /// Options controlling encryption pipeline behavior.
@@ -212,6 +205,69 @@ struct ManifestFileEntry {
     rel_path: String,
     plaintext_size: u64,
     plaintext_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata: Option<FileMetadata>,
+}
+
+/// Portable metadata added without changing the v1 wire header; legacy readers ignore it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FileMetadata {
+    modified_secs: Option<u64>,
+    modified_nanos: u32,
+    owner_executable: bool,
+}
+impl FileMetadata {
+    fn capture(path: &Path) -> Result<Self> {
+        let meta = fs::metadata(path)?;
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+        #[cfg(unix)]
+        let owner_executable = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o100 != 0
+        };
+        #[cfg(not(unix))]
+        let owner_executable = false;
+        Ok(Self {
+            modified_secs: modified.map(|d| d.as_secs()),
+            modified_nanos: modified.map_or(0, |d| d.subsec_nanos()),
+            owner_executable,
+        })
+    }
+    fn modified_time(&self) -> Result<Option<SystemTime>> {
+        if self.modified_nanos >= 1_000_000_000 {
+            return Err(FfenError::InvalidFormat(
+                "Invalid modification timestamp".into(),
+            ));
+        }
+        self.modified_secs
+            .map(|seconds| {
+                SystemTime::UNIX_EPOCH
+                    .checked_add(std::time::Duration::new(seconds, self.modified_nanos))
+                    .ok_or_else(|| {
+                        FfenError::InvalidFormat("Modification timestamp overflow".into())
+                    })
+            })
+            .transpose()
+    }
+
+    fn apply(&self, file: &File) -> Result<()> {
+        if let Some(modified) = self.modified_time()? {
+            file.set_times(fs::FileTimes::new().set_modified(modified))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(if self.owner_executable {
+                0o700
+            } else {
+                0o600
+            }))?;
+        }
+        Ok(())
+    }
 }
 
 /// Manifest stored inside a Layer 3 `OuterWrapper` tar archive.
@@ -263,6 +319,18 @@ fn check_cancelled(cancel: &Option<Arc<AtomicBool>>) -> Result<()> {
         if flag.load(Ordering::Relaxed) {
             return Err(FfenError::Cancelled);
         }
+    }
+    Ok(())
+}
+
+fn validate_vault_extension(path: &Path) -> Result<()> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("evault"))
+    {
+        return Err(FfenError::InvalidFormat(
+            "Unsupported vault extension; open a .ffen file".into(),
+        ));
     }
     Ok(())
 }
@@ -341,3 +409,6 @@ impl ProgressThrottle {
             .is_ok()
     }
 }
+
+#[cfg(test)]
+mod tests;

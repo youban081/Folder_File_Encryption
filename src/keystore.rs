@@ -3,8 +3,6 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-#[cfg(unix)]
-use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -49,7 +47,7 @@ pub enum KeyEntryKind {
 }
 
 /// Metadata and key material for a single encrypted file, folder container, or outer wrapper.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyRecord {
     pub id: Uuid,
     pub kind: KeyEntryKind,
@@ -119,6 +117,21 @@ pub const MAX_ARGON2_T_COST: u32 = 32;
 pub const MIN_ARGON2_P_COST: u32 = 1;
 /// Maximum accepted Argon2id parallelism (lanes).
 pub const MAX_ARGON2_P_COST: u32 = 16;
+
+thread_local! { static TRUSTED_LEGACY_KDF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// Explicitly opt in to the historical high-cost KDF range for trusted legacy data.
+/// The opt-in is thread-scoped and reset even if the operation unwinds.
+pub fn with_trusted_legacy_kdf<T>(operation: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TRUSTED_LEGACY_KDF.with(|v| v.set(self.0));
+        }
+    }
+    let _reset = Reset(TRUSTED_LEGACY_KDF.with(|v| v.replace(true)));
+    operation()
+}
 
 /// Argon2id KDF cost parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1057,13 +1070,89 @@ impl Keystore {
         Ok(merged_from_disk)
     }
 
-    /// Validates that `src` is a well-formed `FFEN_KEYSTORE_V1` envelope and atomically
-    /// copies its raw encrypted bytes to `dest`.
-    pub fn import_backup(src: &Path, dest: &Path) -> Result<()> {
+    /// Authenticates a backup before replacing a destination. Existing bytes are retained
+    /// in a private, uniquely named recovery copy; failed authentication never touches them.
+    pub fn import_backup_with_password(
+        src: &Path,
+        dest: &Path,
+        master_password: &str,
+    ) -> Result<()> {
         let raw_bytes = read_bounded(src)?;
-        let _envelope = parse_envelope(&raw_bytes)?;
+        let backup = Self::unlock(src, master_password)?;
+        if *backup
+            .revision
+            .lock()
+            .map_err(|_| FfenError::Keystore("Revision lock poisoned".into()))?
+            != Some(Sha256::digest(&raw_bytes).into())
+        {
+            return Err(FfenError::Keystore(
+                "Backup changed during authentication".into(),
+            ));
+        }
+        if same_file_path(src, dest)? {
+            return Err(FfenError::Keystore(
+                "Backup source and destination must differ".into(),
+            ));
+        }
         let _lock = lock_destination(dest)?;
+        if dest.exists() {
+            let previous = read_bounded(dest)?;
+            let copy_path =
+                dest.with_file_name(format!("keystore_before_import_{}.ffen.db", Uuid::new_v4()));
+            let mut copy = crate::secure_fs::create_private_file(&copy_path)?;
+            copy.write_all(&previous)?;
+            copy.sync_all()?;
+            crate::secure_fs::sync_parent(&copy_path)?;
+        }
         atomic_write(dest, &raw_bytes)
+    }
+
+    /// Legacy structural import can create a new destination only. Replacement requires
+    /// [`Self::import_backup_with_password`] so a corrupted backup cannot destroy live keys.
+    pub fn import_backup(src: &Path, dest: &Path) -> Result<()> {
+        let raw = read_bounded(src)?;
+        parse_envelope(&raw)?;
+        let _lock = lock_destination(dest)?;
+        let mut file = crate::secure_fs::create_private_file(dest)?;
+        file.write_all(&raw)?;
+        file.sync_all()?;
+        crate::secure_fs::sync_parent(dest)?;
+        Ok(())
+    }
+
+    /// Re-open and authenticate the committed catalog using the live DB key before deletion.
+    pub fn verify_persisted(&self) -> Result<()> {
+        self.ensure_unlocked()?;
+        let _lock = lock_destination(&self.path)?;
+        let raw = read_bounded(&self.path)?;
+        if *self
+            .revision
+            .lock()
+            .map_err(|_| FfenError::Keystore("Revision lock poisoned".into()))?
+            != Some(Sha256::digest(&raw).into())
+        {
+            return Err(FfenError::Keystore(
+                "Keystore changed; original retained".into(),
+            ));
+        }
+        let envelope = parse_envelope(&raw)?;
+        let aad = if envelope.header_bound_aad {
+            self.header.bound_payload_aad()
+        } else {
+            AAD_PAYLOAD.to_vec()
+        };
+        let records = decrypt_payload(
+            &self.db_key,
+            &envelope.payload_nonce_hex,
+            &envelope.payload_ct_hex,
+            &aad,
+        )?;
+        if records != self.records {
+            return Err(FfenError::Keystore(
+                "Persisted key catalog mismatch; original retained".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Returns the number of key records currently loaded in memory (0 when locked).
@@ -1099,6 +1188,9 @@ impl Keystore {
 
     fn build_envelope_bytes(&self) -> Result<Vec<u8>> {
         let plaintext = Zeroizing::new(serde_json::to_vec(&self.records)?);
+        if plaintext.len() as u64 > MAX_KEYSTORE_BYTES / 2 - 4096 {
+            return Err(FfenError::Keystore("Keystore capacity exceeded (64 MiB). Use a separate keystore; existing keys and originals retained.".into()));
+        }
         let payload_nonce = random_bytes::<NONCE_LEN>();
         let payload_aad = self.header.bound_payload_aad();
         let cipher = Aes256Gcm::new_from_slice(&*self.db_key)
@@ -1138,7 +1230,11 @@ impl Keystore {
             payload_ct_hex: &payload_ct_hex,
         };
 
-        Ok(serde_json::to_vec_pretty(&envelope)?)
+        let bytes = serde_json::to_vec_pretty(&envelope)?;
+        if bytes.len() as u64 > MAX_KEYSTORE_BYTES {
+            return Err(FfenError::Keystore("Keystore capacity exceeded (64 MiB). Existing database and originals retained; create a separate keystore.".into()));
+        }
+        Ok(bytes)
     }
 
     fn ensure_unlocked(&self) -> Result<()> {
@@ -1170,12 +1266,21 @@ fn random_key_32() -> Zeroizing<[u8; KEY_LEN]> {
     Zeroizing::new(random_bytes::<KEY_LEN>())
 }
 
-fn derive_kek(
+pub(crate) fn derive_kek(
     secret: &[u8],
     salt: &[u8; SALT_LEN],
     kdf_params: KdfParams,
 ) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    static KDF_BUDGET: Mutex<()> = Mutex::new(());
+    let _budget = KDF_BUDGET
+        .lock()
+        .map_err(|_| FfenError::Kdf("KDF budget lock poisoned".into()))?;
     kdf_params.validate()?;
+    if (kdf_params.m_cost > 262_144 || kdf_params.t_cost > 6 || kdf_params.p_cost > 4)
+        && !TRUSTED_LEGACY_KDF.with(|v| v.get())
+    {
+        return Err(FfenError::Kdf("KDF exceeds interactive budget (256 MiB, t=6, p=4). This file requires offline recovery with its original trusted tool.".into()));
+    }
     let params = Params::new(
         kdf_params.m_cost,
         kdf_params.t_cost,
@@ -1501,14 +1606,7 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     };
 
     let write_res = (|| -> Result<()> {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
+        let mut file = crate::secure_fs::create_private_file(&tmp_path)?;
         file.write_all(data)?;
         file.sync_all()?;
         Ok(())
@@ -1524,14 +1622,7 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
         return Err(FfenError::Io(e));
     }
 
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
-    }
+    crate::secure_fs::sync_parent(path)?;
 
     Ok(())
 }

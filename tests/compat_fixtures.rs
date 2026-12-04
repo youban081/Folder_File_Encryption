@@ -1,4 +1,4 @@
-//! Backwards-compatibility regression tests against frozen v1 `.ffen` and legacy `.evault`
+//! Backwards-compatibility regression tests against frozen v1 `.ffen`
 //! binary fixtures stored under `tests/fixtures/v1/`.
 
 use std::fs;
@@ -19,7 +19,7 @@ fn fixtures_dir() -> PathBuf {
 }
 
 #[test]
-fn frozen_v1_single_file_ffen_and_legacy_evault_decrypt_cleanly() {
+fn frozen_v1_file_and_folder_decrypt_cleanly() {
     let dir = fixtures_dir();
     let ks = Keystore::unlock(&dir.join("keystore.ffen.db"), FIXTURE_PASSWORD)
         .expect("unlock frozen v1 keystore");
@@ -42,17 +42,7 @@ fn frozen_v1_single_file_ffen_and_legacy_evault_decrypt_cleanly() {
         b"Frozen v1 single-file plaintext payload for backwards compatibility."
     );
 
-    // 2. Frozen legacy `.evault` extension (same wire format)
-    let legacy_vault = dir.join("legacy_v1.evault");
-    verify_vault_health(&legacy_vault, &ks, None).expect("verify frozen .evault");
-    let dec_legacy = decrypt_vault(&legacy_vault, &out_root.join("legacy_out"), &ks, None)
-        .expect("decrypt legacy .evault");
-    assert_eq!(
-        fs::read(&dec_legacy.output_path).unwrap(),
-        b"Frozen v1 single-file plaintext payload for backwards compatibility."
-    );
-
-    // 3. Frozen v1 nested folder `.ffen` (3-layer)
+    // 2. Frozen v1 nested folder `.ffen` (3-layer)
     let folder_vault = dir.join("sample_folder_v1.ffen");
     verify_vault_health(&folder_vault, &ks, None).expect("verify frozen folder .ffen");
     let folder_info = inspect_vault(&folder_vault, &ks).expect("inspect frozen folder .ffen");

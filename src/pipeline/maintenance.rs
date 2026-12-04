@@ -52,14 +52,15 @@ pub struct ReencryptResult {
     pub file_count: usize,
 }
 
-/// Verifies the AEAD integrity of a single `.ffen` / `.evault` file against `keystore`
+/// Verifies the AEAD integrity of a single `.ffen` file against `keystore`
 /// without writing any decrypted plaintext to disk.
 pub fn verify_vault_health(
     vault_path: &Path,
     keystore: &Keystore,
     cancel: Option<&AtomicBool>,
 ) -> Result<Uuid> {
-    let header = crypto::read_evault_header(vault_path)?;
+    super::validate_vault_extension(vault_path)?;
+    let header = crypto::read_vault_header(vault_path)?;
     let key_bytes = keystore.get_key(header.entry_id)?;
     let key = Key256::from_bytes(*key_bytes);
     let stats = crypto::verify_file_with_cancel(vault_path, &key, cancel)?;
@@ -72,29 +73,31 @@ pub fn verify_vault_health(
     Ok(header.entry_id)
 }
 
-/// Performs a deep integrity check on a single `.ffen` / `.evault` file: verifies the outer
-/// AEAD stream, inspects the vault manifest, and confirms every inner layer key is present in
-/// `keystore` without writing any plaintext to disk.
+/// Performs a deep integrity check on a single `.ffen` file: verifies the outer
+/// AEAD stream and every inner file/key/digest. File plaintext is authenticated into a sink;
+/// private temporary storage is used only for manifests and intermediate encrypted containers.
 pub fn verify_vault_deep(
     vault_path: &Path,
     keystore: &Keystore,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<Uuid> {
-    let vault_id = verify_vault_health(vault_path, keystore, cancel.as_deref())?;
-    let info = crate::pipeline::inspect_vault_with_cancel(vault_path, keystore, cancel.as_deref())?;
-    if info.vault_id != vault_id {
-        return Err(FfenError::IntegrityCheckFailed(format!(
-            "Manifest vault ID mismatch (outer {vault_id}, inner {})",
-            info.vault_id
-        )));
-    }
-    Ok(vault_id)
+    let staging = TempDirGuard::new("verify_deep")?;
+    let restored = super::decrypt::decrypt_vault_internal(
+        vault_path,
+        staging.path(),
+        keystore,
+        None,
+        None,
+        cancel,
+        true,
+    )?;
+    Ok(restored.vault_id)
 }
 
-/// Performs a read-only integrity check across all vaults registered in `keystore`.
+/// Checks complete restorability across all vaults registered in `keystore`.
 ///
-/// Each vault's header, keystore key binding, and full AEAD chunk authentication tags are
-/// verified without emitting plaintext to disk.
+/// Every referenced key, payload, size and digest is verified in a private disposable
+/// workspace. The registered vaults and key catalog are not modified.
 pub fn verify_all_vaults(
     keystore: &Keystore,
     cancel: Option<Arc<AtomicBool>>,
@@ -128,7 +131,7 @@ pub fn verify_all_vaults(
                 report.missing += 1;
                 VaultHealthStatus::MissingFile
             }
-            Some(path) => match verify_vault_health(path, keystore, cancel.as_deref()) {
+            Some(path) => match verify_vault_deep(path, keystore, cancel.clone()) {
                 Ok(found_id) if found_id == vault.id => {
                     report.healthy += 1;
                     VaultHealthStatus::Healthy

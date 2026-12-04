@@ -410,9 +410,9 @@ impl FfenApp {
             ui.label(
                 RichText::new(tr(
                     lang,
-                    "지정해 두면 새 볼트가 생성되거나 Keystore가 변경될 때마다 keystore_auto_backup.ffen.db 파일을 자동으로 갱신합니다.",
-                    "When configured, automatically updates keystore_auto_backup.ffen.db whenever a new vault is created or the Keystore changes.",
-                    "設定しておくと、新しいボルトが作成されるかKeystoreが変更されるたびに keystore_auto_backup.ffen.db を自動更新します。",
+                    "변경할 때마다 독립 백업을 만들고 최근 20개를 보관합니다. keystore_auto_backup.ffen.db는 최신 사본입니다.",
+                    "Each change creates an independent backup; the latest 20 are retained. keystore_auto_backup.ffen.db remains the latest copy.",
+                    "変更ごとに独立したバックアップを作成し、最新20個を保持します。keystore_auto_backup.ffen.dbは最新のコピーです。",
                 ))
                 .size(11.5)
                 .color(Color32::from_rgb(148, 163, 184)),

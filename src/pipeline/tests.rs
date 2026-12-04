@@ -90,7 +90,7 @@ fn single_file_two_layer_roundtrip_with_korean_name() {
     );
 
     // Verify .ffen header is FolderContainer + Aes256Gcm.
-    let header = crypto::read_evault_header(&enc.vault_path).expect("read header");
+    let header = crypto::read_vault_header(&enc.vault_path).expect("read header");
     assert_eq!(header.layer_kind, LayerKind::FolderContainer);
     assert_eq!(header.cipher, CipherSuite::Aes256Gcm);
     assert_eq!(header.entry_id, enc.vault_id);
@@ -165,7 +165,7 @@ fn nested_folder_three_layer_roundtrip() {
     );
 
     // Verify .ffen header is OuterWrapper + XChaCha20Poly1305.
-    let header = crypto::read_evault_header(&enc.vault_path).expect("read header");
+    let header = crypto::read_vault_header(&enc.vault_path).expect("read header");
     assert_eq!(header.layer_kind, LayerKind::OuterWrapper);
     assert_eq!(header.cipher, CipherSuite::XChaCha20Poly1305);
     assert_eq!(header.entry_id, enc.vault_id);
@@ -549,6 +549,57 @@ fn bench_encrypt_2000_small_files() {
             dec_elapsed.as_secs_f64() * 1000.0,
             enc.total_plaintext_bytes
         );
+}
+
+#[test]
+fn verification_authenticates_contents_without_publishing_plaintext() {
+    let work = TempDirGuard::new("verify_sink").unwrap();
+    let mut ks = init_test_keystore(work.path());
+    let source = work.path().join("payload.txt");
+    fs::write(&source, b"verified without a plaintext output file").unwrap();
+    let encrypted = encrypt_path(
+        &source,
+        &work.path().join("vaults"),
+        &mut ks,
+        &EncryptOptions::default(),
+        None,
+    )
+    .unwrap();
+    let scratch = work.path().join("verification");
+    let result = super::decrypt::decrypt_vault_internal(
+        &encrypted.vault_path,
+        &scratch,
+        &ks,
+        None,
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(result.vault_id, encrypted.vault_id);
+    assert_eq!(result.file_count, 1);
+    assert!(!result.output_path.exists());
+    assert!(
+        !scratch.exists(),
+        "the empty verification directory is cleaned up"
+    );
+    assert_eq!(
+        fs::read(&source).unwrap(),
+        b"verified without a plaintext output file"
+    );
+}
+
+#[test]
+fn removed_extension_is_rejected_by_inspection_decryption_and_verification() {
+    let work = TempDirGuard::new("unsupported_extension").unwrap();
+    let ks = init_test_keystore(work.path());
+    let unsupported = work.path().join("removed.EVAULT");
+    fs::write(&unsupported, b"unsupported extension").unwrap();
+    assert!(inspect_vault(&unsupported, &ks).is_err());
+    assert!(decrypt_vault(&unsupported, &work.path().join("out"), &ks, None).is_err());
+    assert!(verify_vault_health(&unsupported, &ks, None).is_err());
+    assert!(verify_vault_deep(&unsupported, &ks, None).is_err());
+    assert!(!work.path().join("out").exists());
 }
 
 #[test]

@@ -13,18 +13,16 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use argon2::{Algorithm, Argon2, Params, Version};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 use crate::crypto::{self, CipherSuite, Key256, LayerKind};
 use crate::error::{FfenError, Result};
 use crate::keystore::KdfParams;
 use crate::pipeline::{
     attach_output_path_context, create_output_dir, create_private_file,
-    ensure_sufficient_disk_space, TempFileGuard,
+    ensure_sufficient_disk_space, TempDirGuard,
 };
 
 /// File extension for standalone passphrase-encrypted vaults.
@@ -38,14 +36,7 @@ fn derive_standalone_key(
     salt: &[u8; STANDALONE_SALT_LEN],
     kdf: KdfParams,
 ) -> Result<Key256> {
-    kdf.validate()?;
-    let params = Params::new(kdf.m_cost, kdf.t_cost, kdf.p_cost, Some(32))
-        .map_err(|e| FfenError::Kdf(format!("Invalid Argon2id params: {e}")))?;
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut raw = Zeroizing::new([0u8; 32]);
-    argon2
-        .hash_password_into(passphrase.as_bytes(), salt, &mut *raw)
-        .map_err(|e| FfenError::Kdf(format!("Argon2id derivation failed: {e}")))?;
+    let raw = crate::keystore::derive_kek(passphrase.as_bytes(), salt, kdf)?;
     Ok(Key256::from_bytes(*raw))
 }
 
@@ -91,7 +82,10 @@ pub fn encrypt_standalone_file(
             format!("Output file already exists: {}", output_path.display()),
         )));
     }
-    let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     create_output_dir(parent)?;
     crate::secure_fs::reject_links(output_path)?;
     ensure_sufficient_disk_space(
@@ -107,8 +101,8 @@ pub fn encrypt_standalone_file(
     let entry_id = Uuid::new_v4();
     check_cancel_ref(cancel)?;
 
-    let tmp_path = parent.join(format!(".ffenp_tmp_{}.tmp", Uuid::new_v4()));
-    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    let workspace = TempDirGuard::new_in(parent)?;
+    let tmp_path = workspace.path().join("encrypted.ffenp");
 
     {
         let mut reader = BufReader::new(File::open(src_file)?);
@@ -140,7 +134,6 @@ pub fn encrypt_standalone_file(
     check_cancel_ref(cancel)?;
     crate::secure_fs::publish_new(&tmp_path, output_path)
         .map_err(|e| attach_output_path_context(FfenError::Io(e), output_path))?;
-    tmp_guard.disarm();
     Ok(output_path.to_path_buf())
 }
 
@@ -162,7 +155,10 @@ pub fn decrypt_standalone_file(
             format!("Output file already exists: {}", output_path.display()),
         )));
     }
-    let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     create_output_dir(parent)?;
     crate::secure_fs::reject_links(output_path)?;
 
@@ -201,8 +197,8 @@ pub fn decrypt_standalone_file(
     let key = derive_standalone_key(passphrase, &salt, kdf)?;
     check_cancel_ref(cancel)?;
 
-    let tmp_path = parent.join(format!(".ffenp_dec_{}.tmp", Uuid::new_v4()));
-    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    let workspace = TempDirGuard::new_in(parent)?;
+    let tmp_path = workspace.path().join("plaintext");
 
     {
         let tmp_file = create_private_file(&tmp_path)
@@ -216,6 +212,5 @@ pub fn decrypt_standalone_file(
     check_cancel_ref(cancel)?;
     crate::secure_fs::publish_new(&tmp_path, output_path)
         .map_err(|e| attach_output_path_context(FfenError::Io(e), output_path))?;
-    tmp_guard.disarm();
     Ok(output_path.to_path_buf())
 }

@@ -10,7 +10,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 
 use ffen::crypto::{
-    decrypt_stream, encrypt_stream, verify_stream, CipherSuite, EvaultHeader, Key256, LayerKind,
+    decrypt_stream, encrypt_stream, verify_stream, CipherSuite, Key256, LayerKind, VaultHeader,
 };
 use ffen::keystore::{KdfParams, Keystore};
 use ffen::pipeline::{decrypt_vault, encrypt_path, inspect_vault, EncryptOptions};
@@ -122,9 +122,9 @@ impl Drop for TempDirGuard {
 }
 
 #[test]
-fn fuzz_evault_header_parser() {
+fn fuzz_vault_header_parser() {
     let mut rng = XorShift64::new(0xFFEA_0001);
-    let seed_aes = EvaultHeader::new(
+    let seed_aes = VaultHeader::new(
         CipherSuite::Aes256Gcm,
         LayerKind::File,
         4096,
@@ -133,7 +133,7 @@ fn fuzz_evault_header_parser() {
     .unwrap()
     .to_bytes()
     .unwrap();
-    let seed_xchacha = EvaultHeader::new(
+    let seed_xchacha = VaultHeader::new(
         CipherSuite::XChaCha20Poly1305,
         LayerKind::OuterWrapper,
         65_536,
@@ -144,14 +144,14 @@ fn fuzz_evault_header_parser() {
     .unwrap();
 
     // Valid seeds must always parse cleanly.
-    assert!(EvaultHeader::read_from(&mut Cursor::new(&seed_aes)).is_ok());
-    assert!(EvaultHeader::read_from(&mut Cursor::new(&seed_xchacha)).is_ok());
-    assert!(EvaultHeader::read_from(&mut Cursor::new(&[][..])).is_err());
+    assert!(VaultHeader::read_from(&mut Cursor::new(&seed_aes)).is_ok());
+    assert!(VaultHeader::read_from(&mut Cursor::new(&seed_xchacha)).is_ok());
+    assert!(VaultHeader::read_from(&mut Cursor::new(&[][..])).is_err());
 
     for i in 0..50_000usize {
         let seed = if i % 2 == 0 { &seed_aes } else { &seed_xchacha };
         let mutated = rng.mutate(seed);
-        let _ = EvaultHeader::read_from(&mut Cursor::new(&mutated));
+        let _ = VaultHeader::read_from(&mut Cursor::new(&mutated));
     }
 }
 

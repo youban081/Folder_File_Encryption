@@ -71,6 +71,11 @@ pub fn render_manual_tab(
 
     ui.add_space(10.0);
 
+    ui.label(tr(lang,
+        "지원 범위: 파일 내용·이름·빈 폴더, 수정 시각과 소유자 실행 비트입니다. ACL·소유권·xattr·생성 시각·하드링크 관계가 필요하면 원본을 유지하세요. 전체 검증은 파일 평문을 디스크에 쓰지 않으며 자동 백업은 최근 20세대를 보관합니다.",
+        "Supported content: file bytes, names, empty folders, modification time and the owner-executable bit. Keep originals if ACLs, ownership, xattrs, creation times or hardlink relationships matter. Full verification does not save file plaintext to disk; automatic backups retain 20 generations.",
+        "対応範囲はファイル内容・名前・空フォルダ、更新時刻と所有者実行ビットです。ACL・所有権・xattr・作成時刻・ハードリンク関係が必要なら元データを保持してください。完全検証ではファイル平文をディスクに保存せず、自動バックアップは最新20世代を保持します。"));
+
     // 1. Overview & Nested Encryption
     manual_card(
         ui,
@@ -175,9 +180,9 @@ pub fn render_manual_tab(
                 tr(lang, "출력 확장자 (.ffen)", "Output Extension (.ffen)", "出力拡張子 (.ffen)"),
                 tr(
                     lang,
-                    "암호화된 볼트는 모두 .ffen 확장자로 생성됩니다. 기존 .evault 볼트 파일의 복호화도 함께 지원합니다.",
-                    "All encrypted vaults use the .ffen extension. Legacy .evault files are also supported for decryption.",
-                    "暗号化されたボールトはすべて .ffen 拡張子で作成されます。従来の .evault ファイルの復号にも対応しています。",
+                    "암호화된 볼트는 .ffen 확장자로 생성하고 엽니다. 독립 파일 암호화에는 .ffenp 형식을 사용합니다.",
+                    "Encrypted vaults are created and opened as .ffen files. Independent file encryption uses .ffenp.",
+                    "暗号化ボールトは .ffen ファイルとして作成・開封します。独立ファイルの暗号化には .ffenp を使用します。",
                 ),
             );
         },
@@ -226,9 +231,9 @@ pub fn render_manual_tab(
                 tr(lang, "자동 키 관리 및 zeroize 소거", "Auto KMS & Zeroize", "自動鍵管理とzeroize消去"),
                 tr(
                     lang,
-                    "개별 파일·컨테이너 키는 앱이 자동 관리하며, 잠금·자동 잠금·종료 시 메모리의 모든 키를 zeroize로 즉시 0으로 덮어써 소거합니다.",
-                    "Per-file and container keys are managed automatically. Locking, auto-locking, or exiting immediately zeroizes all in-memory key material.",
-                    "個別ファイルやコンテナの鍵は自動管理され、ロック・自動ロック・終了時にメモリ上の鍵データをzeroizeで即座に消去します。",
+                    "앱이 소유한 키 버퍼는 잠금·종료 시 zeroize로 소거합니다. 작업 취소에는 시간이 걸릴 수 있으며 라이브러리·OS의 사본과 페이징까지 소거를 보장하지는 않습니다.",
+                    "App-owned key buffers are zeroized on lock and exit. Cancellation may take time; library/OS copies and paging cannot be guaranteed erased.",
+                    "アプリが所有する鍵バッファはロック・終了時にzeroizeで消去します。中止には時間がかかる場合があり、ライブラリやOSのコピー・ページングの消去は保証できません。",
                 ),
             );
         },
@@ -573,11 +578,12 @@ mod tests {
         let output = PathBuf::from("/tmp/ffen/vaults");
 
         for lang in [Language::Korean, Language::English, Language::Japanese] {
-            let output_frame = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let mut output_frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     render_manual_tab(ui, &keystore, &output, lang);
                 });
             });
+            output_frame.textures_delta.clear();
             assert!(
                 !output_frame.shapes.is_empty(),
                 "manual tab should produce rendered shapes for {lang:?}"
