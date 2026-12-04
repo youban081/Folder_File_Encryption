@@ -47,7 +47,17 @@ const WATCH_RECENT_COOLDOWN: Duration = Duration::from_secs(5);
 const WATCH_MAX_STABILITY_RETRIES: u8 = 60;
 
 /// File extensions ignored by the watch-folder engine (lowercase, without leading dot).
-const IGNORED_EXTENSIONS: &[&str] = &["ffen", "evault", "enc", "tmp", "part", "crdownload"];
+const IGNORED_EXTENSIONS: &[&str] = &[
+    "ffen",
+    "ffenp",
+    "evault",
+    "enc",
+    "tmp",
+    "part",
+    "crdownload",
+    "db",
+    "lock",
+];
 
 /// Temporary/in-progress transfer extensions that indicate a folder is still being populated.
 const IN_PROGRESS_EXTENSIONS: &[&str] = &["tmp", "part", "crdownload"];
@@ -148,6 +158,18 @@ pub enum WorkerCommand {
     ReencryptVault {
         vault_path: PathBuf,
         output_dir: PathBuf,
+    },
+    /// Encrypts a single file into a keystore-independent `.ffenp` passphrase vault.
+    EncryptStandaloneFile {
+        src_path: PathBuf,
+        output_path: PathBuf,
+        passphrase: String,
+    },
+    /// Decrypts a keystore-independent `.ffenp` passphrase vault.
+    DecryptStandaloneFile {
+        vault_path: PathBuf,
+        output_path: PathBuf,
+        passphrase: String,
     },
     Shutdown,
 }
@@ -287,6 +309,26 @@ impl std::fmt::Debug for WorkerCommand {
                 .debug_struct("ReencryptVault")
                 .field("vault_path", vault_path)
                 .field("output_dir", output_dir)
+                .finish(),
+            Self::EncryptStandaloneFile {
+                src_path,
+                output_path,
+                ..
+            } => f
+                .debug_struct("EncryptStandaloneFile")
+                .field("src_path", src_path)
+                .field("output_path", output_path)
+                .field("passphrase", &"[REDACTED]")
+                .finish(),
+            Self::DecryptStandaloneFile {
+                vault_path,
+                output_path,
+                ..
+            } => f
+                .debug_struct("DecryptStandaloneFile")
+                .field("vault_path", vault_path)
+                .field("output_path", output_path)
+                .field("passphrase", &"[REDACTED]")
                 .finish(),
             Self::Shutdown => f.write_str("Shutdown"),
         }
@@ -713,6 +755,8 @@ impl WorkerState {
                     new_password.zeroize();
                 }
                 WorkerCommand::RotateRecoveryKey { current_password } => current_password.zeroize(),
+                WorkerCommand::EncryptStandaloneFile { passphrase, .. }
+                | WorkerCommand::DecryptStandaloneFile { passphrase, .. } => passphrase.zeroize(),
                 _ => {}
             }
             self.emitter.log(
@@ -885,6 +929,24 @@ impl WorkerState {
                 self.handle_reencrypt_vault(vault_path, output_dir);
                 false
             }
+            WorkerCommand::EncryptStandaloneFile {
+                src_path,
+                output_path,
+                mut passphrase,
+            } => {
+                self.handle_encrypt_standalone_file(src_path, output_path, &passphrase);
+                passphrase.zeroize();
+                false
+            }
+            WorkerCommand::DecryptStandaloneFile {
+                vault_path,
+                output_path,
+                mut passphrase,
+            } => {
+                self.handle_decrypt_standalone_file(vault_path, output_path, &passphrase);
+                passphrase.zeroize();
+                false
+            }
             WorkerCommand::Shutdown => {
                 self.handle_shutdown();
                 true
@@ -903,7 +965,7 @@ impl WorkerState {
             return;
         };
 
-        self.cancel_flag.store(false, Ordering::SeqCst);
+        self.reset_cancellation();
         self.emitter.busy(true, "Verifying all vaults...");
         let cb = self.emitter.progress_callback();
         let res = pipeline::verify_all_vaults(ks, Some(Arc::clone(&self.cancel_flag)), Some(cb));
@@ -939,25 +1001,28 @@ impl WorkerState {
     }
 
     fn handle_reencrypt_vault(&mut self, vault_path: PathBuf, output_dir: PathBuf) {
-        let Some(ks) = self.keystore.as_mut() else {
+        if self.keystore.is_none() {
             self.emitter
                 .error("Keystore is locked; unlock before rotating vault keys");
             return;
-        };
+        }
 
-        self.cancel_flag.store(false, Ordering::SeqCst);
+        self.reset_cancellation();
         self.emitter.busy(
             true,
             format!("Re-encrypting {}...", display_name(&vault_path)),
         );
         let cb = self.emitter.progress_callback();
-        let res = pipeline::reencrypt_vault(
-            &vault_path,
-            &output_dir,
-            ks,
-            Some(Arc::clone(&self.cancel_flag)),
-            Some(cb),
-        );
+        let res = {
+            let ks = self.keystore.as_mut().expect("checked above");
+            pipeline::reencrypt_vault(
+                &vault_path,
+                &output_dir,
+                ks,
+                Some(Arc::clone(&self.cancel_flag)),
+                Some(cb),
+            )
+        };
         self.emitter.busy(false, "");
 
         match res {
@@ -981,6 +1046,79 @@ impl WorkerState {
             Err(e) => {
                 self.emitter
                     .error(format!("Vault key rotation failed: {e}"));
+            }
+        }
+    }
+
+    fn handle_encrypt_standalone_file(
+        &mut self,
+        src_path: PathBuf,
+        output_path: PathBuf,
+        passphrase: &str,
+    ) {
+        self.reset_cancellation();
+        self.emitter.busy(
+            true,
+            format!("Encrypting standalone: {}", display_name(&src_path)),
+        );
+        let res = pipeline::encrypt_standalone_file(
+            &src_path,
+            &output_path,
+            passphrase,
+            crate::keystore::KdfParams::default(),
+            Some(&self.cancel_flag),
+        );
+        self.emitter.busy(false, "");
+        match res {
+            Ok(out) => {
+                self.emitter.log(
+                    LogLevel::Success,
+                    format!("Encrypted standalone .ffenp -> {}", out.display()),
+                );
+            }
+            Err(FfenError::Cancelled) => {
+                self.emitter
+                    .log(LogLevel::Warning, "Standalone encryption cancelled by user");
+            }
+            Err(e) => {
+                self.emitter
+                    .error(format!("Standalone encryption failed: {e}"));
+            }
+        }
+    }
+
+    fn handle_decrypt_standalone_file(
+        &mut self,
+        vault_path: PathBuf,
+        output_path: PathBuf,
+        passphrase: &str,
+    ) {
+        self.reset_cancellation();
+        self.emitter.busy(
+            true,
+            format!("Decrypting standalone: {}", display_name(&vault_path)),
+        );
+        let res = pipeline::decrypt_standalone_file(
+            &vault_path,
+            &output_path,
+            passphrase,
+            Some(&self.cancel_flag),
+        );
+        self.emitter.busy(false, "");
+        match res {
+            Ok(out) => {
+                self.emitter.log(
+                    LogLevel::Success,
+                    format!("Decrypted standalone .ffenp -> {}", out.display()),
+                );
+            }
+            Err(FfenError::Cancelled) => {
+                self.emitter
+                    .log(LogLevel::Warning, "Standalone decryption cancelled by user");
+            }
+            Err(e) => {
+                self.emitter
+                    .error(format!("Standalone decryption failed: {e}"));
             }
         }
     }
@@ -1250,6 +1388,33 @@ impl WorkerState {
         vault_path: Option<PathBuf>,
         delete_file_mode: Option<OriginalDeleteMode>,
     ) {
+        if self.keystore.is_none() {
+            self.emitter.error(FfenError::KeystoreLocked.to_string());
+            return;
+        }
+
+        // Delete the vault file BEFORE removing its key from the keystore so a failed file
+        // deletion (e.g., locked file or permission error) never permanently destroys the key.
+        if let (Some(path), Some(mode)) = (&vault_path, delete_file_mode) {
+            if path.exists() {
+                match pipeline::delete_original_path(path, mode) {
+                    Ok(()) => {
+                        self.emitter.log(
+                            LogLevel::Success,
+                            format!("Vault file deleted ({}): {}", mode.label(), path.display()),
+                        );
+                    }
+                    Err(e) => {
+                        self.emitter.error(format!(
+                            "Failed to delete vault file '{}' (keystore record preserved): {e}",
+                            path.display()
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
+
         let Some(ks) = self.keystore.as_mut() else {
             self.emitter.error(FfenError::KeystoreLocked.to_string());
             return;
@@ -1265,29 +1430,6 @@ impl WorkerState {
                     format!("Deleted vault record {vault_id} ({removed} record(s) removed)"),
                 );
                 self.maybe_auto_backup_keystore();
-
-                if let (Some(path), Some(mode)) = (vault_path, delete_file_mode) {
-                    if path.exists() {
-                        match pipeline::delete_original_path(&path, mode) {
-                            Ok(()) => {
-                                self.emitter.log(
-                                    LogLevel::Success,
-                                    format!(
-                                        "볼트 파일({}) 삭제 완료: {}",
-                                        mode.label(),
-                                        path.display()
-                                    ),
-                                );
-                            }
-                            Err(e) => {
-                                self.emitter.error(format!(
-                                    "볼트 파일 삭제 실패 '{}': {e}",
-                                    path.display()
-                                ));
-                            }
-                        }
-                    }
-                }
             }
             Err(e) => {
                 self.emitter
@@ -1456,6 +1598,7 @@ impl WorkerState {
             return;
         }
 
+        self.reset_cancellation();
         let busy_label = match mode {
             OriginalDeleteMode::Trash => "원본을 휴지통으로 이동 중...",
             OriginalDeleteMode::Permanent => "원본을 완전히 삭제 중...",
@@ -1866,9 +2009,12 @@ impl WorkerState {
                 continue;
             }
 
-            let Ok(meta) = fs::metadata(&raw_path) else {
+            let Ok(meta) = fs::symlink_metadata(&raw_path) else {
                 continue;
             };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
 
             if is_recently_processed(&raw_path, &meta, active, now) {
                 continue;
@@ -1926,10 +2072,10 @@ impl WorkerState {
                     continue;
                 }
 
-                let meta = match fs::metadata(path) {
-                    Ok(m) => m,
-                    Err(_) => {
-                        // File disappeared (temporary file or renamed away).
+                let meta = match fs::symlink_metadata(path) {
+                    Ok(m) if !m.file_type().is_symlink() => m,
+                    _ => {
+                        // File disappeared (temporary file or renamed away) or is a symlink.
                         drop_paths.push(path.clone());
                         continue;
                     }
@@ -2045,6 +2191,20 @@ impl WorkerState {
 
         ready_items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
+        // Deduplicate parent + child entries in recursive watch mode: if a directory is ready
+        // to be encrypted as a 3-layer vault, skip its descendants so they are not double-encrypted
+        // or reported as missing after the parent is deleted.
+        let mut covered_dirs: Vec<PathBuf> = Vec::new();
+        ready_items.retain(|(path, _)| {
+            if covered_dirs.iter().any(|dir| path.starts_with(dir)) {
+                return false;
+            }
+            if path.is_dir() {
+                covered_dirs.push(path.clone());
+            }
+            true
+        });
+
         for (path, mut pre_fingerprint) in ready_items {
             if self.lock_requested.load(Ordering::SeqCst) || self.cancel_flag.load(Ordering::SeqCst)
             {
@@ -2075,6 +2235,7 @@ impl WorkerState {
             let options = EncryptOptions {
                 delete_original: false,
                 delete_mode,
+                compress: false,
                 cancel: Some(Arc::clone(&self.cancel_flag)),
             };
             let result = {

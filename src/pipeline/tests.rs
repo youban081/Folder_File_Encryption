@@ -366,6 +366,7 @@ fn encrypt_folder_cancelled_preserves_original_and_leaves_no_vault() {
     let opts = EncryptOptions {
         delete_original: true,
         delete_mode: None,
+        compress: false,
         cancel: Some(cancel),
     };
 
@@ -422,6 +423,7 @@ fn encrypt_folder_cancelled_after_vault_write_removes_partial_vault_and_preserve
     let opts = EncryptOptions {
         delete_original: true,
         delete_mode: None,
+        compress: false,
         cancel: Some(cancel),
     };
 
@@ -649,6 +651,7 @@ fn encrypt_folder_skips_delete_when_new_file_added_during_encryption() {
     let options = EncryptOptions {
         delete_original: false,
         delete_mode: Some(OriginalDeleteMode::Permanent),
+        compress: false,
         cancel: None,
     };
     let res = encrypt_folder(&src_dir, &vaults_dir, &mut ks, &options, Some(progress))
@@ -694,6 +697,7 @@ fn encrypt_single_file_skips_delete_when_modified_during_encryption() {
     let options = EncryptOptions {
         delete_original: false,
         delete_mode: Some(OriginalDeleteMode::Permanent),
+        compress: false,
         cancel: None,
     };
     let res = encrypt_single_file(&src_file, &vaults_dir, &mut ks, &options, Some(progress))

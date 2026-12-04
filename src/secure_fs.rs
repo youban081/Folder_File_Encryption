@@ -38,6 +38,7 @@ pub(crate) fn available_disk_space(path: &Path) -> Option<u64> {
         // Use POSIX `df -Pk` to avoid architecture-specific `struct statvfs` ABI layouts.
         let output = std::process::Command::new("df")
             .arg("-Pk")
+            .arg("--")
             .arg(probe)
             .output()
             .ok()?;
@@ -45,15 +46,7 @@ pub(crate) fn available_disk_space(path: &Path) -> Option<u64> {
             return None;
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let data_line = stdout.lines().nth(1)?;
-        // POSIX `df -Pk` columns: Filesystem 1024-blocks Used Available Capacity Mounted-on
-        // Parse from the right in case the filesystem field contains spaces.
-        let cols: Vec<&str> = data_line.split_whitespace().collect();
-        if cols.len() < 4 {
-            return None;
-        }
-        let avail_kib: u64 = cols[cols.len() - 3].parse().ok()?;
-        avail_kib.checked_mul(1024)
+        parse_df_pk_available_bytes(&stdout)
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -62,18 +55,58 @@ pub(crate) fn available_disk_space(path: &Path) -> Option<u64> {
     }
 }
 
+/// Parses available bytes from POSIX `df -Pk` output, handling mount points and
+/// filesystem names that contain spaces by anchoring on the `Capacity%` column.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn parse_df_pk_available_bytes(stdout: &str) -> Option<u64> {
+    let data_line = stdout.lines().nth(1)?;
+    let cols: Vec<&str> = data_line.split_whitespace().collect();
+    // POSIX `df -Pk` columns: Filesystem 1024-blocks Used Available Capacity Mounted-on
+    // Locate the Capacity column (e.g. "42%" or "100%") whose preceding 3 columns are u64s.
+    for idx in (3..cols.len()).rev() {
+        let cap = cols[idx];
+        let is_capacity = cap
+            .strip_suffix('%')
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            || cap == "-";
+        if is_capacity
+            && cols[idx - 3].parse::<u64>().is_ok()
+            && cols[idx - 2].parse::<u64>().is_ok()
+        {
+            if let Ok(avail_kib) = cols[idx - 1].parse::<u64>() {
+                return avail_kib.checked_mul(1024);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn workspace_root() -> PathBuf {
     std::env::temp_dir().join(format!("ffen-work-{}", user_tag()))
 }
 
 pub(crate) fn reject_links(path: &Path) -> io::Result<()> {
     for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        // On macOS, `/var` and `/tmp` are OS-managed symlinks to `/private/var` and `/private/tmp`.
+        #[cfg(target_os = "macos")]
+        if ancestor == Path::new("/var") || ancestor == Path::new("/tmp") {
+            continue;
+        }
         match fs::symlink_metadata(ancestor) {
             Ok(meta) => {
                 #[cfg(windows)]
                 let link = {
                     use std::os::windows::fs::MetadataExt;
-                    meta.file_attributes() & 0x400 != 0
+                    if meta.file_attributes() & 0x400 != 0 {
+                        // Only reject actual symlink / junction mount-point reparse points;
+                        // allow cloud-sync placeholders (OneDrive IO_REPARSE_TAG_CLOUD_*).
+                        windows::is_symlink_or_junction_reparse_point(ancestor)
+                    } else {
+                        false
+                    }
                 };
                 #[cfg(not(windows))]
                 let link = meta.file_type().is_symlink();
@@ -117,17 +150,17 @@ pub(crate) fn publish_new(src: &Path, dst: &Path) -> io::Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        use std::ffi::CString;
+        use std::ffi::{c_char, c_int, c_uint, CString};
         use std::os::unix::ffi::OsStrExt;
         // SAFETY: Linux `renameat2(2)` syscall wrapper in libc with exact C ABI signature.
         unsafe extern "C" {
             fn renameat2(
-                olddirfd: i32,
-                old: *const i8,
-                newdirfd: i32,
-                new: *const i8,
-                flags: u32,
-            ) -> i32;
+                olddirfd: c_int,
+                old: *const c_char,
+                newdirfd: c_int,
+                new: *const c_char,
+                flags: c_uint,
+            ) -> c_int;
         }
         let src = CString::new(src.as_os_str().as_bytes())?;
         let dst = CString::new(dst.as_os_str().as_bytes())?;
@@ -140,11 +173,11 @@ pub(crate) fn publish_new(src: &Path, dst: &Path) -> io::Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        use std::ffi::CString;
+        use std::ffi::{c_char, c_int, c_uint, CString};
         use std::os::unix::ffi::OsStrExt;
         // SAFETY: macOS `renamex_np(2)` symbol in libSystem with exact C ABI signature.
         unsafe extern "C" {
-            fn renamex_np(old: *const i8, new: *const i8, flags: u32) -> i32;
+            fn renamex_np(old: *const c_char, new: *const c_char, flags: c_uint) -> c_int;
         }
         let src = CString::new(src.as_os_str().as_bytes())?;
         let dst = CString::new(dst.as_os_str().as_bytes())?;
@@ -173,12 +206,14 @@ pub(crate) struct PrivateWorkspace {
 fn coordination_lock() -> io::Result<fs::File> {
     let path = std::env::temp_dir().join(format!("ffen-work-setup-{}.lock", user_tag()));
     reject_links(&path)?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
     file.lock()?;
     Ok(file)
 }
@@ -192,16 +227,25 @@ impl PrivateWorkspace {
         let path = root.join(format!(".ffen-work-{}", uuid::Uuid::new_v4()));
         create_private_dir(&path)?;
         // The marker is created last; directories without it are never treated as ours.
-        let owner = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path.join(".owner"))?;
-        owner.try_lock().map_err(io::Error::other)?;
-        Ok(Self {
-            path,
-            owner: Some(owner),
-        })
+        let owner_res = (|| -> io::Result<fs::File> {
+            let owner = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(path.join(".owner"))?;
+            owner.try_lock().map_err(io::Error::other)?;
+            Ok(owner)
+        })();
+        match owner_res {
+            Ok(owner) => Ok(Self {
+                path,
+                owner: Some(owner),
+            }),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&path);
+                Err(e)
+            }
+        }
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -213,21 +257,30 @@ impl Drop for PrivateWorkspace {
     fn drop(&mut self) {
         // Hold the same lock as cleanup: releasing the marker and removing the tree must
         // not race another process attempting to clean this workspace.
-        if let Ok(_lock) = coordination_lock() {
-            self.owner.take();
-            let _ = fs::remove_dir_all(&self.path);
-        }
+        // Even if acquiring the coordination lock fails, still release and attempt cleanup
+        // so plaintext staging files are never leaked.
+        let _lock = coordination_lock().ok();
+        self.owner.take();
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
 fn cleanup_stale(root: &Path) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
-        let entry = entry?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         let name = entry.file_name();
         let Some(id) = name.to_str().and_then(|s| s.strip_prefix(".ffen-work-")) else {
             continue;
         };
-        if uuid::Uuid::parse_str(id).is_err() || !entry.file_type()?.is_dir() {
+        if uuid::Uuid::parse_str(id).is_err() {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
             continue;
         }
         let path = entry.path();
@@ -244,7 +297,9 @@ fn cleanup_stale(root: &Path) -> io::Result<()> {
         if file.try_lock().is_ok() {
             drop(file);
             // Only UUID workspaces with an unlocked ownership marker are eligible.
-            fs::remove_dir_all(path)?;
+            // Best-effort removal: do not abort new workspace creation if one abandoned
+            // directory has a transient OS handle.
+            let _ = fs::remove_dir_all(path);
         }
     }
     Ok(())
@@ -271,6 +326,24 @@ mod windows {
             size: *mut u32,
         ) -> i32;
     }
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    struct Win32FindDataW {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        file_size_high: u32,
+        file_size_low: u32,
+        reserved0: u32,
+        reserved1: u32,
+        file_name: [u16; 260],
+        alternate_file_name: [u16; 14],
+    }
     // SAFETY: Standard Win32 kernel32 filesystem and heap APIs with exact ABI signatures.
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -283,9 +356,49 @@ mod windows {
             total_number_of_bytes: *mut u64,
             total_number_of_free_bytes: *mut u64,
         ) -> i32;
+        fn FindFirstFileW(
+            file_name: *const u16,
+            find_file_data: *mut Win32FindDataW,
+        ) -> *mut c_void;
+        fn FindClose(handle: *mut c_void) -> i32;
     }
     fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain(Some(0)).collect()
+        let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+        // Add extended-length `\\?\` prefix for long absolute paths (>= 248 UTF-16 code units).
+        if raw.len() >= 248 && path.is_absolute() && !raw.starts_with(&[b'\\' as u16, b'\\' as u16])
+        {
+            let mut prefixed = Vec::with_capacity(raw.len() + 5);
+            prefixed.extend_from_slice(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+            prefixed.extend_from_slice(&raw);
+            prefixed.push(0);
+            prefixed
+        } else {
+            let mut out = Vec::with_capacity(raw.len() + 1);
+            out.extend_from_slice(&raw);
+            out.push(0);
+            out
+        }
+    }
+    pub(super) fn is_symlink_or_junction_reparse_point(path: &Path) -> bool {
+        const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        let invalid_handle = (-1isize) as *mut c_void;
+        let wide_path = wide(path);
+        let mut data = std::mem::MaybeUninit::<Win32FindDataW>::zeroed();
+        // SAFETY: `wide_path` is NUL-terminated UTF-16 and `data` points to valid uninit memory.
+        let handle = unsafe { FindFirstFileW(wide_path.as_ptr(), data.as_mut_ptr()) };
+        if handle == invalid_handle {
+            // If we cannot inspect the reparse tag (e.g. root drive `C:\`), allow drive roots
+            // and conservatively reject non-root paths.
+            return path.parent().is_some();
+        }
+        // SAFETY: `FindFirstFileW` succeeded, so `data` is initialized and `handle` is valid.
+        let tag = unsafe {
+            let initialized = data.assume_init();
+            FindClose(handle);
+            initialized.reserved0
+        };
+        tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT
     }
     pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
         let path = wide(path);
@@ -450,5 +563,14 @@ mod tests {
         let space = available_disk_space(&non_existent_child)
             .expect("temp dir filesystem should report available space");
         assert!(space > 0);
+    }
+
+    #[test]
+    fn parse_df_pk_handles_spaces_in_mount_point() {
+        let sample = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1 488245288 120000000 368245288 25% /Volumes/My External Drive\n";
+        assert_eq!(
+            parse_df_pk_available_bytes(sample),
+            Some(368_245_288u64 * 1024)
+        );
     }
 }

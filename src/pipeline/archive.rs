@@ -144,6 +144,7 @@ pub(super) enum TarInput<'a> {
 
 /// Streams a tar archive containing `manifest_name` and `files` directly into
 /// `crypto::encrypt_stream` without writing an intermediate `.tar` file to disk.
+/// When `compress` is `true`, the tar stream is gzip-compressed before AEAD encryption.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pack_and_encrypt_tar<M: Serialize>(
     dst_path: &Path,
@@ -154,6 +155,7 @@ pub(super) fn pack_and_encrypt_tar<M: Serialize>(
     cipher: CipherSuite,
     layer_kind: LayerKind,
     entry_id: Uuid,
+    compress: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<crypto::EncryptStats> {
     let manifest_bytes = serde_json::to_vec_pretty(manifest)?;
@@ -162,53 +164,75 @@ pub(super) fn pack_and_encrypt_tar<M: Serialize>(
 
     let (tar_res, enc_res) = std::thread::scope(|s| {
         let tar_handle = s.spawn(move || -> Result<()> {
-            // Buffer small tar header/padding writes to reduce pipe mutex & condvar contention.
-            let mut builder = tar::Builder::new(BufWriter::with_capacity(64 * 1024, pipe_writer));
+            fn write_tar_entries<W: Write>(
+                out: W,
+                manifest_name: &str,
+                manifest_bytes: &[u8],
+                files: &[TarInput<'_>],
+                cancel: Option<&AtomicBool>,
+            ) -> Result<W> {
+                let mut builder = tar::Builder::new(out);
 
-            let mut header = tar::Header::new_gnu();
-            header.set_size(manifest_bytes.len() as u64);
-            header.set_mode(0o644);
-            header.set_entry_type(tar::EntryType::Regular);
-            header.set_cksum();
+                let mut header = tar::Header::new_gnu();
+                header.set_size(manifest_bytes.len() as u64);
+                header.set_mode(0o644);
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_cksum();
 
-            builder
-                .append_data(&mut header, manifest_name, manifest_bytes.as_slice())
-                .map_err(|e| {
-                    FfenError::Archive(format!("Failed to append {manifest_name} to tar: {e}"))
-                })?;
+                builder
+                    .append_data(&mut header, manifest_name, manifest_bytes)
+                    .map_err(|e| {
+                        FfenError::Archive(format!("Failed to append {manifest_name} to tar: {e}"))
+                    })?;
 
-            for item in files {
-                match item {
-                    TarInput::Disk(disk_path, tar_name) => {
-                        builder
-                            .append_path_with_name(disk_path, tar_name)
-                            .map_err(|e| {
-                                FfenError::Archive(format!(
-                                    "Failed to append '{tar_name}' to tar: {e}"
-                                ))
-                            })?;
+                for item in files {
+                    if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                        return Err(FfenError::Cancelled);
                     }
-                    TarInput::Memory(bytes, tar_name) => {
-                        let mut entry_header = tar::Header::new_gnu();
-                        entry_header.set_size(bytes.len() as u64);
-                        entry_header.set_mode(0o644);
-                        entry_header.set_entry_type(tar::EntryType::Regular);
-                        entry_header.set_cksum();
-                        builder
-                            .append_data(&mut entry_header, tar_name, *bytes)
-                            .map_err(|e| {
-                                FfenError::Archive(format!(
-                                    "Failed to append '{tar_name}' to tar: {e}"
-                                ))
-                            })?;
+                    match item {
+                        TarInput::Disk(disk_path, tar_name) => {
+                            builder
+                                .append_path_with_name(disk_path, tar_name)
+                                .map_err(|e| {
+                                    FfenError::Archive(format!(
+                                        "Failed to append '{tar_name}' to tar: {e}"
+                                    ))
+                                })?;
+                        }
+                        TarInput::Memory(bytes, tar_name) => {
+                            let mut entry_header = tar::Header::new_gnu();
+                            entry_header.set_size(bytes.len() as u64);
+                            entry_header.set_mode(0o644);
+                            entry_header.set_entry_type(tar::EntryType::Regular);
+                            entry_header.set_cksum();
+                            builder
+                                .append_data(&mut entry_header, tar_name, *bytes)
+                                .map_err(|e| {
+                                    FfenError::Archive(format!(
+                                        "Failed to append '{tar_name}' to tar: {e}"
+                                    ))
+                                })?;
+                        }
                     }
                 }
+
+                builder
+                    .into_inner()
+                    .map_err(|e| FfenError::Archive(format!("Failed to finalize tar archive: {e}")))
             }
 
-            let mut writer = builder
-                .into_inner()
-                .map_err(|e| FfenError::Archive(format!("Failed to finalize tar archive: {e}")))?;
-            writer.flush()?;
+            // Buffer small tar header/padding writes to reduce pipe mutex & condvar contention.
+            let buffered = BufWriter::with_capacity(64 * 1024, pipe_writer);
+            if compress {
+                let gz = flate2::write::GzEncoder::new(buffered, flate2::Compression::fast());
+                let gz = write_tar_entries(gz, manifest_name, &manifest_bytes, files, cancel)?;
+                let mut inner = gz.finish()?;
+                inner.flush()?;
+            } else {
+                let mut inner =
+                    write_tar_entries(buffered, manifest_name, &manifest_bytes, files, cancel)?;
+                inner.flush()?;
+            }
             Ok(())
         });
 
@@ -261,6 +285,20 @@ pub(super) fn decrypt_and_unpack_tar_flat(
     allow_inmem: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<HashMap<String, Vec<u8>>> {
+    decrypt_and_unpack_tar_flat_filtered(vault_path, dst_dir, key, allow_inmem, None, cancel)
+}
+
+/// Streams `crypto::decrypt_stream` directly into a flat tar unpacker, optionally unpacking
+/// only entries whose names appear in `only_names` (skipping all other entries without writing
+/// them to disk).
+pub(super) fn decrypt_and_unpack_tar_flat_filtered(
+    vault_path: &Path,
+    dst_dir: &Path,
+    key: &Key256,
+    allow_inmem: bool,
+    only_names: Option<&HashSet<String>>,
+    cancel: Option<&AtomicBool>,
+) -> Result<HashMap<String, Vec<u8>>> {
     fs::create_dir_all(dst_dir)?;
     let mut src_reader = BufReader::with_capacity(256 * 1024, File::open(vault_path)?);
     let (mut pipe_writer, pipe_reader) = memory_pipe(STREAM_PIPE_CAPACITY);
@@ -280,7 +318,13 @@ pub(super) fn decrypt_and_unpack_tar_flat(
 
         // Buffer small 512-byte tar header reads to reduce pipe mutex & condvar contention.
         let mut buf_pipe_reader = BufReader::with_capacity(64 * 1024, pipe_reader);
-        let unpack_res = unpack_tar_flat_reader(&mut buf_pipe_reader, dst_dir, allow_inmem);
+        let unpack_res = unpack_tar_flat_buf_reader(
+            &mut buf_pipe_reader,
+            dst_dir,
+            allow_inmem,
+            only_names,
+            cancel,
+        );
         // Drop reader before joining so an unpack error unblocks decrypt_stream immediately.
         drop(buf_pipe_reader);
 
@@ -298,13 +342,151 @@ pub(super) fn decrypt_and_unpack_tar_flat(
     }
 }
 
+/// Fast manifest-only reader: decrypts the encrypted tar stream just far enough to extract
+/// `manifest_name` (always the first tar entry), stopping immediately without unpacking any
+/// `.enc` payloads to disk.
+pub(super) fn decrypt_and_read_manifest_only(
+    vault_path: &Path,
+    key: &Key256,
+    manifest_name: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>> {
+    let mut src_reader = BufReader::with_capacity(256 * 1024, File::open(vault_path)?);
+    let (mut pipe_writer, pipe_reader) = memory_pipe(STREAM_PIPE_CAPACITY);
+
+    let (dec_res, read_res) = std::thread::scope(|s| {
+        let dec_handle = s.spawn(move || -> Result<()> {
+            crypto::decrypt_stream_with_cancel(
+                &mut src_reader,
+                &mut pipe_writer,
+                key,
+                |_| {},
+                cancel,
+            )?;
+            pipe_writer.flush()?;
+            Ok(())
+        });
+
+        let mut buf_pipe_reader = BufReader::with_capacity(64 * 1024, pipe_reader);
+        let read_res = read_single_tar_entry(&mut buf_pipe_reader, manifest_name, cancel);
+        drop(buf_pipe_reader);
+
+        let dec_res = dec_handle
+            .join()
+            .unwrap_or_else(|_| Err(FfenError::Crypto("Decryption thread panicked".to_string())));
+        (dec_res, read_res)
+    });
+
+    match (read_res, dec_res) {
+        (Ok(bytes), Ok(())) => Ok(bytes),
+        // Early stop after reading manifest causes expected BrokenPipe in decrypt thread.
+        (Ok(bytes), Err(dec_err)) if is_broken_pipe_error(&dec_err) => Ok(bytes),
+        (Ok(_), Err(dec_err)) => Err(dec_err),
+        (Err(read_err), Err(dec_err)) if is_broken_pipe_error(&dec_err) => Err(read_err),
+        (Err(_), Err(dec_err)) => Err(dec_err),
+        (Err(read_err), Ok(())) => Err(read_err),
+    }
+}
+
+fn read_single_tar_entry<R: io::BufRead>(
+    reader: &mut R,
+    target_name: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>> {
+    let is_gzip = reader
+        .fill_buf()
+        .map(|b| b.len() >= 2 && b[0] == 0x1f && b[1] == 0x8b)
+        .unwrap_or(false);
+    if is_gzip {
+        let mut gz = flate2::read::GzDecoder::new(reader);
+        read_single_tar_entry_raw(&mut gz, target_name, cancel)
+    } else {
+        read_single_tar_entry_raw(reader, target_name, cancel)
+    }
+}
+
+fn read_single_tar_entry_raw<R: Read>(
+    reader: &mut R,
+    target_name: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>> {
+    const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
+    let mut archive = tar::Archive::new(reader);
+    for entry_res in archive
+        .entries()
+        .map_err(|e| FfenError::Archive(format!("Failed to read tar entries: {e}")))?
+    {
+        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err(FfenError::Cancelled);
+        }
+        let mut entry =
+            entry_res.map_err(|e| FfenError::Archive(format!("Failed to read tar entry: {e}")))?;
+        if !entry.header().entry_type().is_file() {
+            return Err(FfenError::Archive(
+                "Unexpected non-regular file entry inside vault tar archive".to_string(),
+            ));
+        }
+        let entry_path = entry
+            .path()
+            .map_err(|e| FfenError::Archive(format!("Invalid tar entry path: {e}")))?;
+        let name = entry_path.to_str().ok_or_else(|| {
+            FfenError::Archive("Non-UTF-8 entry name inside vault tar archive".to_string())
+        })?;
+        validate_single_name(name)?;
+        if name == target_name {
+            let size = entry.header().size().unwrap_or(u64::MAX);
+            if size > MAX_MANIFEST_BYTES {
+                return Err(FfenError::InvalidFormat(format!(
+                    "Manifest '{target_name}' exceeds maximum size ({MAX_MANIFEST_BYTES} bytes)"
+                )));
+            }
+            let mut buf = Vec::with_capacity(size as usize);
+            entry.read_to_end(&mut buf)?;
+            return Ok(buf);
+        }
+    }
+    Err(FfenError::InvalidFormat(format!(
+        "Missing {target_name} inside vault tar archive"
+    )))
+}
+
+fn unpack_tar_flat_buf_reader<R: io::BufRead>(
+    reader: &mut R,
+    dst_dir: &Path,
+    allow_inmem: bool,
+    only_names: Option<&HashSet<String>>,
+    cancel: Option<&AtomicBool>,
+) -> Result<HashMap<String, Vec<u8>>> {
+    let is_gzip = reader
+        .fill_buf()
+        .map(|b| b.len() >= 2 && b[0] == 0x1f && b[1] == 0x8b)
+        .unwrap_or(false);
+    if is_gzip {
+        let mut gz = flate2::read::GzDecoder::new(reader);
+        unpack_tar_flat_reader_inner(&mut gz, dst_dir, allow_inmem, only_names, cancel)
+    } else {
+        unpack_tar_flat_reader_inner(reader, dst_dir, allow_inmem, only_names, cancel)
+    }
+}
+
 /// Unpacks a flat tar archive stream (containing only single-level regular files such as manifests
 /// and UUID-named `.enc`/`.ffen` files) into `dst_dir` (or in-memory for small entries when
 /// `allow_inmem` is `true`), rejecting any path traversal or nested paths.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn unpack_tar_flat_reader<R: Read>(
     reader: &mut R,
     dst_dir: &Path,
     allow_inmem: bool,
+) -> Result<HashMap<String, Vec<u8>>> {
+    unpack_tar_flat_reader_inner(reader, dst_dir, allow_inmem, None, None)
+}
+
+fn unpack_tar_flat_reader_inner<R: Read>(
+    reader: &mut R,
+    dst_dir: &Path,
+    allow_inmem: bool,
+    only_names: Option<&HashSet<String>>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<HashMap<String, Vec<u8>>> {
     let mut archive = tar::Archive::new(reader);
     let mut copy_buf = vec![0u8; 256 * 1024];
@@ -317,6 +499,9 @@ pub(super) fn unpack_tar_flat_reader<R: Read>(
         .entries()
         .map_err(|e| FfenError::Archive(format!("Failed to read tar entries: {e}")))?
     {
+        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err(FfenError::Cancelled);
+        }
         entry_count = entry_count.saturating_add(1);
         if entry_count > MAX_ARCHIVE_ENTRIES {
             return Err(FfenError::Archive(format!(
@@ -347,6 +532,12 @@ pub(super) fn unpack_tar_flat_reader<R: Read>(
             )));
         }
 
+        if let Some(allowed) = only_names {
+            if !allowed.contains(name) {
+                continue;
+            }
+        }
+
         if allow_inmem
             && entry_size <= SMALL_FILE_INMEM_LIMIT + 1024
             && inmem_used.saturating_add(entry_size) <= INMEM_BUDGET_BYTES
@@ -360,6 +551,9 @@ pub(super) fn unpack_tar_flat_reader<R: Read>(
             let out_path = dst_dir.join(name);
             let mut out_file = create_private_file(&out_path)?;
             loop {
+                if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    return Err(FfenError::Cancelled);
+                }
                 let n = entry.read(&mut copy_buf)?;
                 if n == 0 {
                     break;

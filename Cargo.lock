@@ -149,6 +149,7 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -1357,6 +1358,7 @@ dependencies = [
  "directories",
  "eframe",
  "egui",
+ "flate2",
  "hex",
  "notify",
  "notify-rust",

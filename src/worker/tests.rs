@@ -194,6 +194,7 @@ fn worker_full_lifecycle_encrypt_lock_unlock_decrypt() {
             options: EncryptOptions {
                 delete_original: false,
                 delete_mode: None,
+                compress: false,
                 cancel: None,
             },
         })
@@ -453,6 +454,7 @@ fn relink_vault_and_delete_vault_record_via_worker() {
             options: EncryptOptions {
                 delete_original: false,
                 delete_mode: None,
+                compress: false,
                 cancel: None,
             },
         })
@@ -575,6 +577,7 @@ fn export_and_import_keystore_backup_via_worker() {
             options: EncryptOptions {
                 delete_original: false,
                 delete_mode: None,
+                compress: false,
                 cancel: None,
             },
         })
@@ -673,6 +676,7 @@ fn request_cancel_stops_encrypt_without_error_event() {
             options: EncryptOptions {
                 delete_original: false,
                 delete_mode: None,
+                compress: false,
                 cancel: None,
             },
         })
@@ -797,6 +801,7 @@ fn encrypt_paths_emits_prompt_delete_originals_and_permanent_delete_removes_them
             options: EncryptOptions {
                 delete_original: false,
                 delete_mode: None,
+                compress: false,
                 cancel: None,
             },
         })
@@ -870,6 +875,7 @@ fn encrypt_paths_with_delete_original_true_skips_prompt() {
             options: EncryptOptions {
                 delete_original: true,
                 delete_mode: None,
+                compress: false,
                 cancel: None,
             },
         })

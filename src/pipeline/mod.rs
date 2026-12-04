@@ -59,10 +59,11 @@ pub(crate) use decrypt::inspect_vault_with_cancel;
 pub use decrypt::{
     decrypt_vault, decrypt_vault_selected, decrypt_vault_with_cancel, inspect_vault,
 };
+use encrypt::ensure_sufficient_disk_space;
 pub use encrypt::{encrypt_folder, encrypt_path, encrypt_single_file};
 pub use maintenance::{
-    reencrypt_vault, verify_all_vaults, verify_vault_health, ReencryptResult, VaultHealthEntry,
-    VaultHealthReport, VaultHealthStatus,
+    reencrypt_vault, verify_all_vaults, verify_vault_deep, verify_vault_health, ReencryptResult,
+    VaultHealthEntry, VaultHealthReport, VaultHealthStatus,
 };
 pub use standalone::{decrypt_standalone_file, encrypt_standalone_file, STANDALONE_EXTENSION};
 pub use wipe::{delete_original_path, secure_wipe_path};
@@ -116,6 +117,8 @@ pub struct EncryptOptions {
     /// Explicit post-verification deletion mode (Trash, Permanent, or SecureWipe).
     /// Takes precedence over `delete_original` when `Some`.
     pub delete_mode: Option<OriginalDeleteMode>,
+    /// Optional gzip compression of container archives before AEAD encryption (default `false`).
+    pub compress: bool,
     /// Optional cooperative cancellation flag checked across pipeline stages and loops.
     pub cancel: Option<Arc<AtomicBool>>,
 }

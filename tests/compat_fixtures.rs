@@ -74,3 +74,36 @@ fn frozen_v1_single_file_ffen_and_legacy_evault_decrypt_cleanly() {
 
     let _ = fs::remove_dir_all(&out_root);
 }
+
+#[test]
+fn standalone_ffenp_wire_format_v1_roundtrip_and_header_contract() {
+    use ffen::keystore::KdfParams;
+    use ffen::pipeline::{decrypt_standalone_file, encrypt_standalone_file};
+
+    let out_root = std::env::temp_dir().join(format!("ffenp_compat_{}", Uuid::new_v4()));
+    fs::create_dir_all(&out_root).unwrap();
+    let src = out_root.join("note.txt");
+    let vault = out_root.join("note.ffenp");
+    let dec = out_root.join("note_out.txt");
+    fs::write(&src, b"FFENP1 compatibility payload").unwrap();
+
+    let kdf = KdfParams {
+        m_cost: 16_384,
+        t_cost: 2,
+        p_cost: 1,
+    };
+    encrypt_standalone_file(&src, &vault, "compat-pass-123", kdf, None).expect("encrypt ffenp");
+
+    // Verify wire header magic ("FFENP1") + KDF fields + embedded FFEN stream magic at offset 34.
+    let raw = fs::read(&vault).unwrap();
+    assert!(raw.len() > 38);
+    assert_eq!(&raw[0..6], b"FFENP1");
+    assert_eq!(u32::from_le_bytes(raw[6..10].try_into().unwrap()), 16_384);
+    assert_eq!(u32::from_le_bytes(raw[10..14].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(raw[14..18].try_into().unwrap()), 1);
+    assert_eq!(&raw[34..38], b"FFEN");
+
+    decrypt_standalone_file(&vault, &dec, "compat-pass-123", None).expect("decrypt ffenp");
+    assert_eq!(fs::read(&dec).unwrap(), b"FFENP1 compatibility payload");
+    let _ = fs::remove_dir_all(&out_root);
+}

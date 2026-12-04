@@ -87,6 +87,15 @@ pub(super) fn should_ignore_watch_path(path: &Path, active: &ActiveWatcher) -> b
 }
 
 pub(super) fn has_ignored_extension(path: &Path) -> bool {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if name.starts_with("~$")
+            || name.eq_ignore_ascii_case("Thumbs.db")
+            || name.eq_ignore_ascii_case("desktop.ini")
+            || name == ".DS_Store"
+        {
+            return true;
+        }
+    }
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
@@ -108,9 +117,11 @@ pub(super) fn is_file_unlocked_for_read(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ (1): allows concurrent readers without disrupting AV/indexers,
+        // while still failing if another process holds a write handle without read sharing.
         OpenOptions::new()
             .read(true)
-            .share_mode(0)
+            .share_mode(1)
             .open(path)
             .is_ok()
     }

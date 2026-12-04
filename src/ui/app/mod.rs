@@ -1,6 +1,6 @@
 //! Main `eframe::App` implementation for `ffen`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,9 +13,12 @@ use zeroize::Zeroize;
 pub use crate::config::AutoLockTimeout;
 use crate::config::{AppConfig, OriginalDeletePolicy, ThemeMode, WatchDeletePolicy};
 use crate::keystore::{KeyEntryKind, Keystore, VaultSummary};
-use crate::pipeline::{EncryptOptions, PipelineProgress, VaultInspection};
-use crate::ui::auth::{AuthAction, AuthState};
-use crate::ui::fonts;
+use crate::pipeline::{EncryptOptions, PipelineProgress, VaultHealthStatus, VaultInspection};
+use crate::ui::auth::{
+    clear_recovery_clipboard_now, render_password_strength_bar, AuthAction, AuthState,
+    MIN_PASSWORD_LEN,
+};
+use crate::ui::fonts::{self, ThemePalette};
 use crate::ui::i18n::{app_window_title, tr, Language};
 use crate::ui::manual;
 use crate::ui::tray::{SystemTray, TrayAction};
@@ -28,8 +31,15 @@ mod vault_list;
 mod workspace;
 
 const MAX_LOG_ENTRIES: usize = 500;
-const MIN_PASSWORD_LEN: usize = 8;
-const VAULT_ROW_HEIGHT: f32 = 76.0;
+const VAULT_ROW_HEIGHT: f32 = 78.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum VaultSort {
+    #[default]
+    Newest,
+    NameAsc,
+    NameDesc,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppTab {
@@ -186,6 +196,14 @@ pub struct FfenApp {
     rk_rotate_pending: bool,
     rk_rotate_status: Option<(bool, String)>,
 
+    // Optional gzip compression for new vaults, vault health & sorting, log filtering, shortcuts.
+    compress_vaults: bool,
+    vault_health: HashMap<Uuid, VaultHealthStatus>,
+    vault_sort: VaultSort,
+    vault_only_missing: bool,
+    log_warnings_only: bool,
+    focus_vault_search: bool,
+
     logs: VecDeque<LogEntry>,
 }
 
@@ -260,6 +278,12 @@ impl FfenApp {
             rk_rotate_password: String::new(),
             rk_rotate_pending: false,
             rk_rotate_status: None,
+            compress_vaults: config.compress_vaults,
+            vault_health: HashMap::new(),
+            vault_sort: VaultSort::default(),
+            vault_only_missing: false,
+            log_warnings_only: false,
+            focus_vault_search: false,
             logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
         };
 
@@ -281,14 +305,14 @@ impl FfenApp {
                 LogLevel::Warning,
                 tr(
                     app.language,
-                    "Windows 한글/일본어 폰트(malgun.ttf 등)를 찾지 못해 기본 폰트를 사용합니다.",
-                    "Could not find Windows CJK fonts (malgun.ttf, etc.); using default font.",
-                    "Windowsの日本語/韓国語フォント(malgun.ttf等)が見つからないため、デフォルトフォントを使用します。",
+                    "시스템 CJK 폰트를 찾지 못해 기본 폰트를 사용합니다.",
+                    "Could not find system CJK fonts; using default font.",
+                    "システムのCJKフォントが見つからないため、デフォルトフォントを使用します。",
                 ),
             );
         }
 
-        match SystemTray::new_with_callback(on_tray_event) {
+        match SystemTray::new_with_callback_and_lang(on_tray_event, app.language) {
             Ok(tray) => {
                 app.tray = Some(tray);
                 app.push_log(
@@ -335,6 +359,7 @@ impl FfenApp {
             font_scale_pct: self.font_scale_pct.clamp(85, 140),
             output_dir: Some(self.output_dir.clone()),
             watch_dir: self.watch_dir.clone(),
+            compress_vaults: self.compress_vaults,
             delete_original: self.delete_policy != OriginalDeletePolicy::Ask,
             delete_policy: self.delete_policy,
             watch_delete_original: self.watch_delete_policy != WatchDeletePolicy::Keep,
@@ -344,6 +369,7 @@ impl FfenApp {
             auto_backup_dir: self.auto_backup_dir.clone(),
             auto_lock: self.auto_lock,
             minimize_to_tray_on_close: self.minimize_to_tray_on_close,
+            ..AppConfig::default()
         };
         if let Err(e) = cfg.save(&self.config_path) {
             let msg = match self.language {
@@ -401,20 +427,34 @@ impl FfenApp {
     fn rebuild_filtered_vaults(&mut self) {
         let query = self.vault_search.trim().to_lowercase();
         self.filtered_vault_indices.clear();
-        if query.is_empty() {
-            self.filtered_vault_indices
-                .extend(0..self.vault_cache.len());
-            return;
-        }
         for (i, entry) in self.vault_cache.iter().enumerate() {
-            let name_match = entry.name_lower.contains(&query);
-            let path_match = entry
-                .path_lower
-                .as_deref()
-                .map(|p| p.contains(&query))
-                .unwrap_or(false);
-            if name_match || path_match {
-                self.filtered_vault_indices.push(i);
+            if self.vault_only_missing && entry.file_exists {
+                continue;
+            }
+            if !query.is_empty() {
+                let name_match = entry.name_lower.contains(&query);
+                let path_match = entry
+                    .path_lower
+                    .as_deref()
+                    .map(|p| p.contains(&query))
+                    .unwrap_or(false);
+                if !name_match && !path_match {
+                    continue;
+                }
+            }
+            self.filtered_vault_indices.push(i);
+        }
+        let cache = &self.vault_cache;
+        match self.vault_sort {
+            // `keystore.list_vaults()` already orders newest-first; preserve that order by default.
+            VaultSort::Newest => {}
+            VaultSort::NameAsc => {
+                self.filtered_vault_indices
+                    .sort_by(|&a, &b| cache[a].name_lower.cmp(&cache[b].name_lower));
+            }
+            VaultSort::NameDesc => {
+                self.filtered_vault_indices
+                    .sort_by(|&a, &b| cache[b].name_lower.cmp(&cache[a].name_lower));
             }
         }
     }
@@ -441,21 +481,17 @@ impl FfenApp {
 
     fn render_header(&mut self, ctx: &egui::Context) {
         let lang = self.language;
+        let pal = ThemePalette::for_ctx(ctx);
         egui::TopBottomPanel::top("header_bar")
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgb(14, 18, 26))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(35, 42, 56)))
+                    .fill(pal.header_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.card_stroke))
                     .inner_margin(egui::Margin::symmetric(14, 10)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("ffen")
-                            .size(22.0)
-                            .strong()
-                            .color(Color32::from_rgb(45, 212, 191)),
-                    );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("ffen").size(22.0).strong().color(pal.accent));
                     ui.label(
                         RichText::new(tr(
                             lang,
@@ -464,7 +500,7 @@ impl FfenApp {
                             "入れ子ファイル/フォルダ暗号化",
                         ))
                         .size(12.5)
-                        .color(Color32::from_rgb(148, 163, 184)),
+                        .color(pal.text_muted),
                     );
 
                     ui.add_space(10.0);
@@ -472,23 +508,35 @@ impl FfenApp {
                     status_badge(
                         ui,
                         tr(lang, "잠금 해제됨", "Unlocked", "ロック解除済み"),
-                        Color32::from_rgb(16, 62, 52),
-                        Color32::from_rgb(52, 211, 153),
+                        if pal.dark {
+                            Color32::from_rgb(16, 62, 52)
+                        } else {
+                            Color32::from_rgb(209, 250, 229)
+                        },
+                        pal.success,
                     );
 
                     if self.watch_active {
                         status_badge(
                             ui,
                             tr(lang, "감시 폴더 활성", "Watch Active", "監視フォルダ稼働中"),
-                            Color32::from_rgb(16, 56, 74),
-                            Color32::from_rgb(56, 189, 248),
+                            if pal.dark {
+                                Color32::from_rgb(16, 56, 74)
+                            } else {
+                                Color32::from_rgb(224, 242, 254)
+                            },
+                            if pal.dark {
+                                Color32::from_rgb(56, 189, 248)
+                            } else {
+                                Color32::from_rgb(2, 132, 199)
+                            },
                         );
                     } else {
                         status_badge(
                             ui,
                             tr(lang, "감시 꺼짐", "Watch Off", "監視オフ"),
-                            Color32::from_rgb(34, 40, 52),
-                            Color32::from_rgb(148, 163, 184),
+                            pal.inset_bg,
+                            pal.text_muted,
                         );
                     }
 
@@ -505,8 +553,9 @@ impl FfenApp {
                                     .strong()
                                     .color(Color32::from_rgb(254, 226, 226)),
                                 )
-                                .fill(Color32::from_rgb(127, 29, 29)),
+                                .fill(Color32::from_rgb(153, 27, 27)),
                             )
+                            .on_hover_text("Ctrl+L")
                             .clicked()
                         {
                             self.send_command(WorkerCommand::LockKeystore);
@@ -548,11 +597,12 @@ impl FfenApp {
 
     fn render_tab_bar(&mut self, ctx: &egui::Context) {
         let lang = self.language;
+        let pal = ThemePalette::for_ctx(ctx);
         egui::TopBottomPanel::top("tab_bar")
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgb(16, 20, 29))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(35, 42, 56)))
+                    .fill(pal.inset_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.card_stroke))
                     .inner_margin(egui::Margin::symmetric(14, 6)),
             )
             .show(ctx, |ui| {
@@ -601,6 +651,7 @@ impl FfenApp {
 
     fn render_activity_log_panel(&mut self, ctx: &egui::Context) {
         let lang = self.language;
+        let pal = ThemePalette::for_ctx(ctx);
         egui::TopBottomPanel::bottom("activity_log_panel")
             .resizable(true)
             .default_height(145.0)
@@ -608,8 +659,8 @@ impl FfenApp {
             .max_height(320.0)
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgb(13, 16, 23))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(35, 42, 56)))
+                    .fill(pal.inset_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.card_stroke))
                     .inner_margin(egui::Margin::symmetric(14, 8)),
             )
             .show(ctx, |ui| {
@@ -622,7 +673,12 @@ impl FfenApp {
                         ))
                         .size(13.0)
                         .strong()
-                        .color(Color32::from_rgb(203, 213, 225)),
+                        .color(pal.text_primary),
+                    );
+                    ui.add_space(8.0);
+                    ui.checkbox(
+                        &mut self.log_warnings_only,
+                        tr(lang, "경고/오류만", "Warnings & Errors", "警告・エラーのみ"),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -631,11 +687,35 @@ impl FfenApp {
                         {
                             self.logs.clear();
                         }
+                        if ui
+                            .small_button(tr(lang, "복사", "Copy", "コピー"))
+                            .clicked()
+                        {
+                            let mut text = String::new();
+                            for e in &self.logs {
+                                text.push_str(&format!(
+                                    "{} {:?}: {}\n",
+                                    e.timestamp, e.level, e.message
+                                ));
+                            }
+                            ctx.copy_text(text);
+                        }
                     });
                 });
                 ui.add_space(4.0);
 
-                if self.logs.is_empty() {
+                let visible_indices: Vec<usize> = self
+                    .logs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        !self.log_warnings_only
+                            || matches!(e.level, LogLevel::Warning | LogLevel::Error)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+
+                if visible_indices.is_empty() {
                     ui.label(
                         RichText::new(tr(
                             lang,
@@ -644,7 +724,7 @@ impl FfenApp {
                             "まだ記録されたアクティビティはありません。",
                         ))
                         .size(12.0)
-                        .color(Color32::from_rgb(100, 116, 139)),
+                        .color(pal.text_muted),
                     );
                 } else {
                     let row_height = ui.text_style_height(&egui::TextStyle::Body).max(18.0);
@@ -652,8 +732,11 @@ impl FfenApp {
                         .id_salt("activity_log_scroll")
                         .auto_shrink([false, false])
                         .stick_to_bottom(true)
-                        .show_rows(ui, row_height, self.logs.len(), |ui, row_range| {
-                            for idx in row_range {
+                        .show_rows(ui, row_height, visible_indices.len(), |ui, row_range| {
+                            for vis_idx in row_range {
+                                let Some(&idx) = visible_indices.get(vis_idx) else {
+                                    continue;
+                                };
                                 let Some(entry) = self.logs.get(idx) else {
                                     continue;
                                 };
@@ -770,17 +853,42 @@ impl eframe::App for FfenApp {
                 }
             }
         } else {
+            // Global keyboard shortcuts when unlocked and no blocking modal is open.
+            if !self.auth.is_recovery_modal_open()
+                && self.pending_original_delete.is_none()
+                && self.pending_vault_delete.is_none()
+                && self.vault_preview.is_none()
+            {
+                ctx.input(|i| {
+                    if i.modifiers.command {
+                        if i.key_pressed(egui::Key::L) {
+                            self.send_command(WorkerCommand::LockKeystore);
+                        } else if i.key_pressed(egui::Key::F) {
+                            self.active_tab = AppTab::Workspace;
+                            self.focus_vault_search = true;
+                        } else if i.key_pressed(egui::Key::Num1) {
+                            self.active_tab = AppTab::Workspace;
+                        } else if i.key_pressed(egui::Key::Num2) {
+                            self.active_tab = AppTab::Settings;
+                        } else if i.key_pressed(egui::Key::Num3) {
+                            self.active_tab = AppTab::Manual;
+                        } else if i.key_pressed(egui::Key::Num4) {
+                            self.active_tab = AppTab::Language;
+                        }
+                    }
+                });
+            }
             self.render_header(ctx);
             self.render_tab_bar(ctx);
             self.render_activity_log_panel(ctx);
             self.render_main_workspace(ctx);
         }
 
-        // One-time Recovery Key modal stays on top until acknowledged.
-        if self.auth.is_recovery_modal_open() {
-            self.auth.show_recovery_key_modal(ctx, self.language);
-        } else if self.unlocked {
-            if self.pending_original_delete.is_some() {
+        // Only render modals while unlocked so the Recovery Key NEVER leaks over the lock screen.
+        if self.unlocked {
+            if self.auth.is_recovery_modal_open() {
+                self.auth.show_recovery_key_modal(ctx, self.language);
+            } else if self.pending_original_delete.is_some() {
                 self.render_delete_original_modal(ctx);
             } else if self.pending_vault_delete.is_some() {
                 self.render_vault_delete_modal(ctx);
@@ -801,14 +909,36 @@ impl eframe::App for FfenApp {
         self.clear_password_change_inputs();
         self.auth.clear_secret_inputs();
         self.auth.clear_modal_recovery_key();
+        clear_recovery_clipboard_now();
         self.worker.shutdown();
     }
 }
 
+pub(super) fn open_path_in_file_manager(path: &Path) {
+    let target = if path.is_file() {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(target).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(target).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
 fn section_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let pal = ThemePalette::for_ctx(ui.ctx());
     Frame::new()
-        .fill(Color32::from_rgb(22, 27, 37))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 66)))
+        .fill(pal.card_bg)
+        .stroke(Stroke::new(1.0_f32, pal.card_stroke))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
@@ -967,6 +1097,12 @@ mod tests {
             rk_rotate_password: String::new(),
             rk_rotate_pending: false,
             rk_rotate_status: None,
+            compress_vaults: false,
+            vault_health: HashMap::new(),
+            vault_sort: VaultSort::default(),
+            vault_only_missing: false,
+            log_warnings_only: false,
+            focus_vault_search: false,
             logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
         }
     }

@@ -1,6 +1,8 @@
 //! Persistent application settings stored as JSON.
 
-use std::fs::{self, File};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -243,6 +245,10 @@ fn default_font_scale_pct() -> u16 {
     100
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Persistent user-configurable application settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -253,6 +259,14 @@ pub struct AppConfig {
     pub font_scale_pct: u16,
     pub output_dir: Option<PathBuf>,
     pub watch_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub watch_extra_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub watch_ignore_patterns: Vec<String>,
+    #[serde(default = "default_true")]
+    pub watch_ignore_hidden: bool,
+    #[serde(default)]
+    pub compress_vaults: bool,
     pub delete_original: bool,
     pub delete_policy: OriginalDeletePolicy,
     pub watch_delete_original: bool,
@@ -272,6 +286,10 @@ impl Default for AppConfig {
             font_scale_pct: default_font_scale_pct(),
             output_dir: None,
             watch_dir: None,
+            watch_extra_dirs: Vec::new(),
+            watch_ignore_patterns: Vec::new(),
+            watch_ignore_hidden: true,
+            compress_vaults: false,
             delete_original: false,
             delete_policy: OriginalDeletePolicy::default(),
             watch_delete_original: false,
@@ -320,13 +338,25 @@ impl AppConfig {
 
     /// Loads configuration from `path`.
     ///
-    /// Falls back to `Self::default()` if the file does not exist, cannot be
-    /// read, or contains invalid/corrupted JSON.
+    /// If the file exists but contains invalid JSON, preserves a `.corrupt` backup copy
+    /// alongside `path` before falling back to `Self::default()` so subsequent `save()`
+    /// calls do not silently destroy user settings.
     pub fn load(path: &Path) -> Self {
         let Ok(contents) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&contents).unwrap_or_default()
+        match serde_json::from_str(&contents) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                let mut backup = path.as_os_str().to_os_string();
+                backup.push(".corrupt");
+                let backup_path = PathBuf::from(backup);
+                if !backup_path.exists() {
+                    let _ = fs::copy(path, &backup_path);
+                }
+                Self::default()
+            }
+        }
     }
 
     /// Persists configuration to `path` atomically via a temporary file and rename.
@@ -356,7 +386,14 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     };
 
     let write_res = (|| -> Result<()> {
-        let mut file = File::create(&tmp_path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(data)?;
         file.sync_all()?;
         Ok(())
@@ -370,6 +407,15 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(FfenError::Io(e));
+    }
+
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
     }
 
     Ok(())
@@ -410,6 +456,10 @@ mod tests {
             font_scale_pct: 115,
             output_dir: Some(PathBuf::from("/tmp/output")),
             watch_dir: Some(PathBuf::from("/tmp/watch")),
+            watch_extra_dirs: vec![PathBuf::from("/tmp/watch2")],
+            watch_ignore_patterns: vec!["*.bak".to_string(), "node_modules".to_string()],
+            watch_ignore_hidden: false,
+            compress_vaults: true,
             delete_original: true,
             delete_policy: OriginalDeletePolicy::Trash,
             watch_delete_original: true,

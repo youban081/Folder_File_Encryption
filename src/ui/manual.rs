@@ -4,6 +4,7 @@ use std::path::Path;
 
 use egui::{Color32, CornerRadius, Frame, RichText, Stroke};
 
+use crate::ui::fonts::ThemePalette;
 use crate::ui::i18n::{tr, Language};
 
 /// Renders the scrollable localized User Manual content inside the active `egui::Ui`.
@@ -13,10 +14,15 @@ pub fn render_manual_tab(
     output_dir: &Path,
     lang: Language,
 ) {
+    let pal = ThemePalette::for_ctx(ui.ctx());
     // Intro banner
     Frame::new()
-        .fill(Color32::from_rgb(16, 36, 44))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 212, 191)))
+        .fill(if pal.dark {
+            Color32::from_rgb(16, 36, 44)
+        } else {
+            Color32::from_rgb(240, 253, 250)
+        })
+        .stroke(Stroke::new(1.0_f32, pal.accent))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(16, 14))
         .show(ui, |ui| {
@@ -31,7 +37,7 @@ pub fn render_manual_tab(
                     ))
                     .size(18.0)
                     .strong()
-                    .color(Color32::from_rgb(94, 234, 212)),
+                    .color(pal.accent),
                 );
                 ui.add_space(6.0);
                 manual_badge(
@@ -40,9 +46,13 @@ pub fn render_manual_tab(
                         lang,
                         "중첩 암호화 볼트",
                         "Nested Encryption Vault",
-                        "多層暗号化ボールト",
+                        "多層暗号化ボルト",
                     ),
-                    Color32::from_rgb(19, 78, 74),
+                    if pal.dark {
+                        Color32::from_rgb(19, 78, 74)
+                    } else {
+                        Color32::from_rgb(204, 251, 241)
+                    },
                     Color32::from_rgb(94, 234, 212),
                 );
             });
@@ -460,9 +470,10 @@ fn manual_card(
     tag: &str,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
+    let pal = ThemePalette::for_ctx(ui.ctx());
     Frame::new()
-        .fill(Color32::from_rgb(22, 27, 37))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 66)))
+        .fill(pal.card_bg)
+        .stroke(Stroke::new(1.0_f32, pal.card_stroke))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
@@ -472,15 +483,10 @@ fn manual_card(
                     RichText::new(title)
                         .size(14.5)
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(pal.text_primary),
                 );
                 ui.add_space(6.0);
-                manual_badge(
-                    ui,
-                    tag,
-                    Color32::from_rgb(30, 41, 59),
-                    Color32::from_rgb(148, 163, 184),
-                );
+                manual_badge(ui, tag, pal.inset_bg, pal.text_muted);
             });
             ui.add_space(6.0);
             ui.separator();
@@ -490,9 +496,10 @@ fn manual_card(
 }
 
 fn sub_box(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let pal = ThemePalette::for_ctx(ui.ctx());
     Frame::new()
-        .fill(Color32::from_rgb(17, 21, 30))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 62)))
+        .fill(pal.inset_bg)
+        .stroke(Stroke::new(1.0_f32, pal.card_stroke))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -502,10 +509,11 @@ fn sub_box(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn path_callout(ui: &mut egui::Ui, label: &str, path: &Path) {
+    let pal = ThemePalette::for_ctx(ui.ctx());
     ui.add_space(4.0);
     Frame::new()
-        .fill(Color32::from_rgb(15, 20, 29))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 52, 70)))
+        .fill(pal.inset_bg)
+        .stroke(Stroke::new(1.0_f32, pal.card_stroke))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
@@ -515,37 +523,29 @@ fn path_callout(ui: &mut egui::Ui, label: &str, path: &Path) {
                     RichText::new(format!("{label}:"))
                         .size(11.5)
                         .strong()
-                        .color(Color32::from_rgb(94, 234, 212)),
+                        .color(pal.accent),
                 );
                 ui.label(
                     RichText::new(path.display().to_string())
                         .monospace()
                         .size(11.5)
-                        .color(Color32::from_rgb(226, 232, 240)),
+                        .color(pal.text_primary),
                 );
             });
         });
 }
 
 fn bullet(ui: &mut egui::Ui, heading: &str, body: &str) {
+    let pal = ThemePalette::for_ctx(ui.ctx());
     ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new("•")
-                .size(13.0)
-                .strong()
-                .color(Color32::from_rgb(45, 212, 191)),
-        );
+        ui.label(RichText::new("•").size(13.0).strong().color(pal.accent));
         ui.label(
             RichText::new(format!("{heading}:"))
                 .size(12.5)
                 .strong()
-                .color(Color32::from_rgb(226, 232, 240)),
+                .color(pal.text_primary),
         );
-        ui.label(
-            RichText::new(body)
-                .size(12.5)
-                .color(Color32::from_rgb(186, 199, 216)),
-        );
+        ui.label(RichText::new(body).size(12.5).color(pal.text_secondary));
     });
     ui.add_space(4.0);
 }

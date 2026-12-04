@@ -6,6 +6,8 @@ use crossbeam_channel::{unbounded, Receiver};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::ui::i18n::{app_window_title, tr, Language};
+
 /// Actions triggered by user interaction with the system tray icon or menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -41,12 +43,28 @@ impl SystemTray {
     pub fn new_with_callback(
         on_event: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, String> {
+        Self::new_with_callback_and_lang(on_event, Language::Korean)
+    }
+
+    /// Initializes a localized system tray icon and context menu for `lang`.
+    pub fn new_with_callback_and_lang(
+        on_event: Option<Arc<dyn Fn() + Send + Sync>>,
+        lang: Language,
+    ) -> Result<Self, String> {
         let menu = Menu::new();
 
-        let show_item = MenuItem::new("창 열기 (Show)", true, None);
-        let lock_item = MenuItem::new("빠른 잠금 (Quick Lock)", true, None);
+        let show_item = MenuItem::new(
+            tr(lang, "창 열기", "Show Window", "ウィンドウを表示"),
+            true,
+            None,
+        );
+        let lock_item = MenuItem::new(
+            tr(lang, "빠른 잠금", "Quick Lock", "クイックロック"),
+            true,
+            None,
+        );
         let separator = PredefinedMenuItem::separator();
-        let quit_item = MenuItem::new("종료 (Quit)", true, None);
+        let quit_item = MenuItem::new(tr(lang, "종료", "Quit", "終了"), true, None);
 
         let show_id = show_item.id().clone();
         let lock_id = lock_item.id().clone();
@@ -65,7 +83,7 @@ impl SystemTray {
 
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("ffen — 파일/폴더 중첩 암호화")
+            .with_tooltip(app_window_title(lang))
             .with_icon(icon)
             .build()
             .map_err(|e| format!("Failed to build system tray icon: {e}"))?;
@@ -94,22 +112,18 @@ impl SystemTray {
 
         let icon_tx = tx;
         let icon_cb = on_event;
-        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
-            TrayIconEvent::DoubleClick {
-                button: MouseButton::Left,
-                ..
-            }
-            | TrayIconEvent::Click {
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } => {
+            } = event
+            {
                 let _ = icon_tx.send(TrayAction::Show);
                 if let Some(cb) = &icon_cb {
                     cb();
                 }
             }
-            _ => {}
         }));
 
         Ok(Self {

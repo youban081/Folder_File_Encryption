@@ -35,6 +35,10 @@ const KEY_LEN: usize = 32;
 const AAD_MASTER_DEK: &[u8] = b"FFEN_KEYSTORE_V1:master_dek";
 const AAD_RECOVERY_DEK: &[u8] = b"FFEN_KEYSTORE_V1:recovery_dek";
 const AAD_PAYLOAD: &[u8] = b"FFEN_KEYSTORE_V1:payload";
+const AAD_PAYLOAD_BOUND_PREFIX: &[u8] = b"FFEN_KEYSTORE_V1:payload_bound:";
+
+/// Maximum keystore file size accepted when reading from disk (64 MiB) to prevent OOM DoS.
+const MAX_KEYSTORE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Classification of an encrypted entity tracked in the keystore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,14 +55,18 @@ pub struct KeyRecord {
     pub kind: KeyEntryKind,
     pub algorithm: String,
     pub original_name: String,
+    #[serde(default)]
     pub original_rel_path: Option<String>,
     /// 64-character hex string representing a 32-byte symmetric key; zeroized on lock/drop.
     pub key_hex: String,
     pub nonce_hex: String,
     pub plaintext_sha256: String,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
     pub parent_id: Option<Uuid>,
+    #[serde(default)]
     pub vault_path: Option<String>,
+    #[serde(default)]
     pub children: Vec<Uuid>,
 }
 
@@ -113,7 +121,7 @@ pub const MIN_ARGON2_P_COST: u32 = 1;
 pub const MAX_ARGON2_P_COST: u32 = 16;
 
 /// Argon2id KDF cost parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KdfParams {
     /// Memory cost in KiB (default: 65536 = 64 MiB).
     pub m_cost: u32,
@@ -223,6 +231,10 @@ impl KdfParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct KeystoreEnvelope {
     magic: String,
+    #[serde(default)]
+    schema_version: u32,
+    #[serde(default)]
+    header_bound_aad: bool,
     argon2_salt_hex: String,
     argon2_m_cost: u32,
     argon2_t_cost: u32,
@@ -230,6 +242,8 @@ struct KeystoreEnvelope {
     master_wrapped_dek_nonce_hex: String,
     master_wrapped_dek_ct_hex: String,
     recovery_salt_hex: String,
+    #[serde(default)]
+    recovery_kdf_params: Option<KdfParams>,
     recovery_wrapped_dek_nonce_hex: String,
     recovery_wrapped_dek_ct_hex: String,
     payload_nonce_hex: String,
@@ -240,6 +254,8 @@ struct KeystoreEnvelope {
 #[derive(Serialize)]
 struct KeystoreEnvelopeRef<'a> {
     magic: &'a str,
+    schema_version: u32,
+    header_bound_aad: bool,
     argon2_salt_hex: &'a str,
     argon2_m_cost: u32,
     argon2_t_cost: u32,
@@ -247,6 +263,8 @@ struct KeystoreEnvelopeRef<'a> {
     master_wrapped_dek_nonce_hex: &'a str,
     master_wrapped_dek_ct_hex: &'a str,
     recovery_salt_hex: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_kdf_params: Option<KdfParams>,
     recovery_wrapped_dek_nonce_hex: &'a str,
     recovery_wrapped_dek_ct_hex: &'a str,
     payload_nonce_hex: &'a str,
@@ -262,8 +280,44 @@ struct EnvelopeHeader {
     master_wrapped_dek_nonce_hex: String,
     master_wrapped_dek_ct_hex: String,
     recovery_salt_hex: String,
+    recovery_kdf_params: Option<KdfParams>,
     recovery_wrapped_dek_nonce_hex: String,
     recovery_wrapped_dek_ct_hex: String,
+}
+
+impl EnvelopeHeader {
+    fn effective_recovery_kdf(&self) -> KdfParams {
+        self.recovery_kdf_params.unwrap_or(self.kdf_params)
+    }
+
+    /// Computes a deterministic SHA-256 digest of all envelope header fields so `payload_ct`
+    /// cryptographically binds KDF parameters, salts, and wrapped DEK slots against rollback/splicing.
+    fn bound_payload_aad(&self) -> Vec<u8> {
+        let mut hasher = Sha256::new();
+        hasher.update(AAD_PAYLOAD_BOUND_PREFIX);
+        hasher.update(KEYSTORE_MAGIC.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(self.argon2_salt_hex.as_bytes());
+        hasher.update(self.kdf_params.m_cost.to_le_bytes());
+        hasher.update(self.kdf_params.t_cost.to_le_bytes());
+        hasher.update(self.kdf_params.p_cost.to_le_bytes());
+        hasher.update(self.master_wrapped_dek_nonce_hex.as_bytes());
+        hasher.update(self.master_wrapped_dek_ct_hex.as_bytes());
+        hasher.update(self.recovery_salt_hex.as_bytes());
+        if let Some(rkdf) = self.recovery_kdf_params {
+            hasher.update(b"R");
+            hasher.update(rkdf.m_cost.to_le_bytes());
+            hasher.update(rkdf.t_cost.to_le_bytes());
+            hasher.update(rkdf.p_cost.to_le_bytes());
+        }
+        hasher.update(self.recovery_wrapped_dek_nonce_hex.as_bytes());
+        hasher.update(self.recovery_wrapped_dek_ct_hex.as_bytes());
+        let digest = hasher.finalize();
+        let mut aad = Vec::with_capacity(AAD_PAYLOAD_BOUND_PREFIX.len() + digest.len());
+        aad.extend_from_slice(AAD_PAYLOAD_BOUND_PREFIX);
+        aad.extend_from_slice(&digest);
+        aad
+    }
 }
 
 /// Encrypted local Keystore DB managing per-file/folder/wrapper keys via envelope encryption.
@@ -321,6 +375,12 @@ impl Keystore {
                 "Master password must not be empty".to_string(),
             ));
         }
+        if path.exists() {
+            return Err(FfenError::Keystore(format!(
+                "Keystore already exists at '{}'",
+                path.display()
+            )));
+        }
 
         let db_key = random_key_32();
         let recovery_key_bytes = random_key_32();
@@ -330,7 +390,14 @@ impl Keystore {
         let recovery_salt = random_bytes::<SALT_LEN>();
 
         let master_kek = derive_kek(master_password.as_bytes(), &master_salt, kdf_params)?;
-        let recovery_kek = derive_kek(&*recovery_key_bytes, &recovery_salt, kdf_params)?;
+        // Recovery keys already have 256 bits of CSPRNG entropy; minimum valid Argon2id floor
+        // keeps initialization fast while remaining fully compatible with v1 KDF verification.
+        let recovery_kdf = KdfParams {
+            m_cost: MIN_ARGON2_M_COST,
+            t_cost: MIN_ARGON2_T_COST,
+            p_cost: MIN_ARGON2_P_COST,
+        };
+        let recovery_kek = derive_kek(&*recovery_key_bytes, &recovery_salt, recovery_kdf)?;
 
         let (master_nonce, master_ct) = wrap_key(&master_kek, &db_key, AAD_MASTER_DEK)?;
         let (recovery_nonce, recovery_ct) = wrap_key(&recovery_kek, &db_key, AAD_RECOVERY_DEK)?;
@@ -341,6 +408,7 @@ impl Keystore {
             master_wrapped_dek_nonce_hex: hex::encode(master_nonce),
             master_wrapped_dek_ct_hex: hex::encode(master_ct),
             recovery_salt_hex: hex::encode(recovery_salt),
+            recovery_kdf_params: Some(recovery_kdf),
             recovery_wrapped_dek_nonce_hex: hex::encode(recovery_nonce),
             recovery_wrapped_dek_ct_hex: hex::encode(recovery_ct),
         };
@@ -362,7 +430,7 @@ impl Keystore {
     ///
     /// Returns [`FfenError::AuthenticationFailed`] if the password is incorrect.
     pub fn unlock(path: &Path, master_password: &str) -> Result<Self> {
-        let raw = fs::read(path)?;
+        let raw = read_bounded(path)?;
         let envelope = parse_envelope(&raw)?;
         let kdf_params = KdfParams {
             m_cost: envelope.argon2_m_cost,
@@ -381,21 +449,27 @@ impl Keystore {
             decode_hex_vec(&envelope.master_wrapped_dek_ct_hex, "master_wrapped_dek_ct")?;
 
         let db_key = unwrap_key(&master_kek, &master_nonce, &master_ct, AAD_MASTER_DEK)?;
-        let records = decrypt_payload(
-            &db_key,
-            &envelope.payload_nonce_hex,
-            &envelope.payload_ct_hex,
-        )?;
-
         let header = EnvelopeHeader {
             argon2_salt_hex: envelope.argon2_salt_hex,
             kdf_params,
             master_wrapped_dek_nonce_hex: envelope.master_wrapped_dek_nonce_hex,
             master_wrapped_dek_ct_hex: envelope.master_wrapped_dek_ct_hex,
             recovery_salt_hex: envelope.recovery_salt_hex,
+            recovery_kdf_params: envelope.recovery_kdf_params,
             recovery_wrapped_dek_nonce_hex: envelope.recovery_wrapped_dek_nonce_hex,
             recovery_wrapped_dek_ct_hex: envelope.recovery_wrapped_dek_ct_hex,
         };
+        let payload_aad = if envelope.header_bound_aad {
+            header.bound_payload_aad()
+        } else {
+            AAD_PAYLOAD.to_vec()
+        };
+        let records = decrypt_payload(
+            &db_key,
+            &envelope.payload_nonce_hex,
+            &envelope.payload_ct_hex,
+            &payload_aad,
+        )?;
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -420,18 +494,19 @@ impl Keystore {
             ));
         }
 
-        let raw = fs::read(path)?;
+        let raw = read_bounded(path)?;
         let envelope = parse_envelope(&raw)?;
         let kdf_params = KdfParams {
             m_cost: envelope.argon2_m_cost,
             t_cost: envelope.argon2_t_cost,
             p_cost: envelope.argon2_p_cost,
         };
+        let recovery_kdf = envelope.recovery_kdf_params.unwrap_or(kdf_params);
 
         let recovery_key_bytes = parse_recovery_key(recovery_key)?;
         let recovery_salt =
             decode_fixed_hex::<SALT_LEN>(&envelope.recovery_salt_hex, "recovery_salt")?;
-        let recovery_kek = derive_kek(&*recovery_key_bytes, &recovery_salt, kdf_params)?;
+        let recovery_kek = derive_kek(&*recovery_key_bytes, &recovery_salt, recovery_kdf)?;
 
         let recovery_nonce = decode_fixed_hex::<NONCE_LEN>(
             &envelope.recovery_wrapped_dek_nonce_hex,
@@ -448,10 +523,26 @@ impl Keystore {
             &recovery_ct,
             AAD_RECOVERY_DEK,
         )?;
+        let prev_header = EnvelopeHeader {
+            argon2_salt_hex: envelope.argon2_salt_hex,
+            kdf_params,
+            master_wrapped_dek_nonce_hex: envelope.master_wrapped_dek_nonce_hex,
+            master_wrapped_dek_ct_hex: envelope.master_wrapped_dek_ct_hex,
+            recovery_salt_hex: envelope.recovery_salt_hex,
+            recovery_kdf_params: envelope.recovery_kdf_params,
+            recovery_wrapped_dek_nonce_hex: envelope.recovery_wrapped_dek_nonce_hex,
+            recovery_wrapped_dek_ct_hex: envelope.recovery_wrapped_dek_ct_hex,
+        };
+        let payload_aad = if envelope.header_bound_aad {
+            prev_header.bound_payload_aad()
+        } else {
+            AAD_PAYLOAD.to_vec()
+        };
         let records = decrypt_payload(
             &db_key,
             &envelope.payload_nonce_hex,
             &envelope.payload_ct_hex,
+            &payload_aad,
         )?;
 
         // Re-wrap DB_KEY under the new master password with a fresh salt and nonce.
@@ -465,9 +556,10 @@ impl Keystore {
             kdf_params,
             master_wrapped_dek_nonce_hex: hex::encode(new_master_nonce),
             master_wrapped_dek_ct_hex: hex::encode(new_master_ct),
-            recovery_salt_hex: envelope.recovery_salt_hex,
-            recovery_wrapped_dek_nonce_hex: envelope.recovery_wrapped_dek_nonce_hex,
-            recovery_wrapped_dek_ct_hex: envelope.recovery_wrapped_dek_ct_hex,
+            recovery_salt_hex: prev_header.recovery_salt_hex,
+            recovery_kdf_params: prev_header.recovery_kdf_params,
+            recovery_wrapped_dek_nonce_hex: prev_header.recovery_wrapped_dek_nonce_hex,
+            recovery_wrapped_dek_ct_hex: prev_header.recovery_wrapped_dek_ct_hex,
         };
 
         let keystore = Self {
@@ -591,6 +683,7 @@ impl Keystore {
     }
 
     /// Updates metadata for an existing key record and persists the keystore to disk.
+    /// Rolls back in-memory metadata if `save()` fails.
     pub fn update_record(
         &mut self,
         id: Uuid,
@@ -599,8 +692,18 @@ impl Keystore {
         vault_path: Option<String>,
         children: Vec<Uuid>,
     ) -> Result<()> {
+        self.ensure_unlocked()?;
+        let prev = self
+            .records
+            .get(&id)
+            .ok_or_else(|| FfenError::KeyNotFound(id.to_string()))?
+            .clone();
         self.update_record_unsaved(id, nonce_hex, plaintext_sha256, vault_path, children)?;
-        self.save()
+        if let Err(e) = self.save() {
+            self.records.insert(id, prev);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Reserves capacity in the in-memory records map before a bulk key-generation batch.
@@ -692,15 +795,13 @@ impl Keystore {
         Ok(())
     }
 
-    /// Changes the master password protecting this keystore.
-    ///
-    /// Verifies `current_password` against the stored master-wrapped DEK, then re-wraps `DB_KEY`
-    /// under `new_password` using a fresh random salt and nonce while preserving the recovery slot
-    /// and all stored records.
-    pub fn change_master_password(
+    /// Changes the master password protecting this keystore, optionally upgrading Argon2id
+    /// KDF parameters while preserving the existing recovery slot's KDF parameters.
+    pub fn change_master_password_with_kdf(
         &mut self,
         current_password: &str,
         new_password: &str,
+        new_kdf: Option<KdfParams>,
     ) -> Result<()> {
         self.ensure_unlocked()?;
 
@@ -712,11 +813,24 @@ impl Keystore {
 
         self.verify_master_password(current_password)?;
 
+        let target_kdf = match new_kdf {
+            Some(p) => {
+                p.validate()?;
+                p
+            }
+            None => self.header.kdf_params,
+        };
+
         let new_salt = random_bytes::<SALT_LEN>();
-        let new_kek = derive_kek(new_password.as_bytes(), &new_salt, self.header.kdf_params)?;
+        let new_kek = derive_kek(new_password.as_bytes(), &new_salt, target_kdf)?;
         let (new_nonce, new_ct) = wrap_key(&new_kek, &self.db_key, AAD_MASTER_DEK)?;
 
         let prev_header = self.header.clone();
+        // Preserve existing recovery KDF params explicitly if master KDF changes.
+        if self.header.recovery_kdf_params.is_none() && target_kdf != self.header.kdf_params {
+            self.header.recovery_kdf_params = Some(self.header.kdf_params);
+        }
+        self.header.kdf_params = target_kdf;
         self.header.argon2_salt_hex = hex::encode(new_salt);
         self.header.master_wrapped_dek_nonce_hex = hex::encode(new_nonce);
         self.header.master_wrapped_dek_ct_hex = hex::encode(new_ct);
@@ -729,32 +843,57 @@ impl Keystore {
         Ok(())
     }
 
-    /// Verifies `current_password`, generates a brand-new 256-bit Recovery Key,
-    /// re-wraps `DB_KEY` under the new Recovery Key (invalidating the previous one),
-    /// atomically persists the keystore, and returns the new Recovery Key string.
+    /// Changes the master password protecting this keystore.
+    pub fn change_master_password(
+        &mut self,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<()> {
+        self.change_master_password_with_kdf(current_password, new_password, None)
+    }
+
+    /// Verifies `current_password`, rotates `DB_KEY` to a fresh 256-bit random key,
+    /// generates a brand-new 256-bit Recovery Key, re-wraps `DB_KEY` under both the
+    /// master password and new Recovery Key (invalidating the previous recovery key and
+    /// any previously compromised `DB_KEY`), atomically persists the keystore, and returns
+    /// the new Recovery Key string.
     pub fn rotate_recovery_key(&mut self, current_password: &str) -> Result<String> {
         self.ensure_unlocked()?;
 
         self.verify_master_password(current_password)?;
 
+        let new_db_key = random_key_32();
+        let new_master_salt = random_bytes::<SALT_LEN>();
+        let new_master_kek = derive_kek(
+            current_password.as_bytes(),
+            &new_master_salt,
+            self.header.kdf_params,
+        )?;
+        let (new_master_nonce, new_master_ct) =
+            wrap_key(&new_master_kek, &new_db_key, AAD_MASTER_DEK)?;
+
         let new_recovery_key_bytes = random_key_32();
         let new_recovery_key_str = format_recovery_key(&new_recovery_key_bytes);
         let new_recovery_salt = random_bytes::<SALT_LEN>();
-        let new_recovery_kek = derive_kek(
-            &*new_recovery_key_bytes,
-            &new_recovery_salt,
-            self.header.kdf_params,
-        )?;
+        let recovery_kdf = self.header.effective_recovery_kdf();
+        let new_recovery_kek =
+            derive_kek(&*new_recovery_key_bytes, &new_recovery_salt, recovery_kdf)?;
         let (new_recovery_nonce, new_recovery_ct) =
-            wrap_key(&new_recovery_kek, &self.db_key, AAD_RECOVERY_DEK)?;
+            wrap_key(&new_recovery_kek, &new_db_key, AAD_RECOVERY_DEK)?;
 
         let prev_header = self.header.clone();
+        let prev_db_key = std::mem::replace(&mut self.db_key, new_db_key);
+        self.header.argon2_salt_hex = hex::encode(new_master_salt);
+        self.header.master_wrapped_dek_nonce_hex = hex::encode(new_master_nonce);
+        self.header.master_wrapped_dek_ct_hex = hex::encode(new_master_ct);
         self.header.recovery_salt_hex = hex::encode(new_recovery_salt);
+        self.header.recovery_kdf_params = Some(recovery_kdf);
         self.header.recovery_wrapped_dek_nonce_hex = hex::encode(new_recovery_nonce);
         self.header.recovery_wrapped_dek_ct_hex = hex::encode(new_recovery_ct);
 
         if let Err(e) = self.save() {
             self.header = prev_header;
+            self.db_key = prev_db_key;
             return Err(e);
         }
 
@@ -822,20 +961,38 @@ impl Keystore {
             }
         }
 
-        let mut removed_count = 0usize;
+        let mut removed_records: Vec<(Uuid, KeyRecord)> = Vec::with_capacity(to_remove.len());
         for rem_id in &to_remove {
-            if let Some(mut removed) = self.records.remove(rem_id) {
-                removed.key_hex.zeroize();
-                removed_count += 1;
+            if let Some(removed) = self.records.remove(rem_id) {
+                removed_records.push((*rem_id, removed));
             }
         }
 
-        for rec in self.records.values_mut() {
-            rec.children
-                .retain(|child_id| !to_remove.contains(child_id));
+        let mut prev_children: Vec<(Uuid, Vec<Uuid>)> = Vec::new();
+        for (&rec_id, rec) in &mut self.records {
+            if rec.children.iter().any(|c| to_remove.contains(c)) {
+                prev_children.push((rec_id, rec.children.clone()));
+                rec.children
+                    .retain(|child_id| !to_remove.contains(child_id));
+            }
         }
 
-        self.save()?;
+        let removed_count = removed_records.len();
+        if let Err(e) = self.save() {
+            for (rec_id, children) in prev_children {
+                if let Some(rec) = self.records.get_mut(&rec_id) {
+                    rec.children = children;
+                }
+            }
+            for (rem_id, rec) in removed_records {
+                self.records.insert(rem_id, rec);
+            }
+            return Err(e);
+        }
+
+        for (_, mut rec) in removed_records {
+            rec.key_hex.zeroize();
+        }
         Ok(removed_count)
     }
 
@@ -865,15 +1022,45 @@ impl Keystore {
     /// Validates that `src` is a well-formed `FFEN_KEYSTORE_V1` envelope (including magic,
     /// Argon2id parameter bounds, and hex field lengths) without modifying any files.
     pub fn verify_backup(src: &Path) -> Result<()> {
-        let raw_bytes = fs::read(src)?;
+        let raw_bytes = read_bounded(src)?;
         let _envelope = parse_envelope(&raw_bytes)?;
         Ok(())
+    }
+
+    /// Cryptographically verifies that `src` is a valid keystore backup and can be decrypted
+    /// with `master_password` (validating both wrapped DEK and encrypted payload AEAD tags).
+    pub fn verify_backup_with_password(src: &Path, master_password: &str) -> Result<usize> {
+        let ks = Self::unlock(src, master_password)?;
+        Ok(ks.record_count())
+    }
+
+    /// Reloads the latest on-disk keystore using `master_password`, merges any records present
+    /// in `self` that are missing on disk (by UUID), and persists the merged keystore.
+    /// Returns the number of newly merged records from disk.
+    pub fn reload_and_merge(&mut self, master_password: &str) -> Result<usize> {
+        self.ensure_unlocked()?;
+        let mut latest = Self::unlock(&self.path, master_password)?;
+        let before = latest.records.len();
+        for (id, rec) in &self.records {
+            latest.records.entry(*id).or_insert_with(|| rec.clone());
+        }
+        let added_from_local = latest.records.len().saturating_sub(before);
+        if added_from_local > 0 {
+            latest.save()?;
+        }
+        let merged_from_disk = latest
+            .records
+            .keys()
+            .filter(|id| !self.records.contains_key(*id))
+            .count();
+        *self = latest;
+        Ok(merged_from_disk)
     }
 
     /// Validates that `src` is a well-formed `FFEN_KEYSTORE_V1` envelope and atomically
     /// copies its raw encrypted bytes to `dest`.
     pub fn import_backup(src: &Path, dest: &Path) -> Result<()> {
-        let raw_bytes = fs::read(src)?;
+        let raw_bytes = read_bounded(src)?;
         let _envelope = parse_envelope(&raw_bytes)?;
         let _lock = lock_destination(dest)?;
         atomic_write(dest, &raw_bytes)
@@ -913,6 +1100,7 @@ impl Keystore {
     fn build_envelope_bytes(&self) -> Result<Vec<u8>> {
         let plaintext = Zeroizing::new(serde_json::to_vec(&self.records)?);
         let payload_nonce = random_bytes::<NONCE_LEN>();
+        let payload_aad = self.header.bound_payload_aad();
         let cipher = Aes256Gcm::new_from_slice(&*self.db_key)
             .map_err(|e| FfenError::Crypto(e.to_string()))?;
         let payload_ct = cipher
@@ -920,7 +1108,7 @@ impl Keystore {
                 Nonce::from_slice(&payload_nonce),
                 Payload {
                     msg: plaintext.as_slice(),
-                    aad: AAD_PAYLOAD,
+                    aad: &payload_aad,
                 },
             )
             .map_err(|e| FfenError::Crypto(format!("Failed to encrypt keystore payload: {e}")))?;
@@ -934,6 +1122,8 @@ impl Keystore {
 
         let envelope = KeystoreEnvelopeRef {
             magic: KEYSTORE_MAGIC,
+            schema_version: 2,
+            header_bound_aad: true,
             argon2_salt_hex: &self.header.argon2_salt_hex,
             argon2_m_cost: self.header.kdf_params.m_cost,
             argon2_t_cost: self.header.kdf_params.t_cost,
@@ -941,6 +1131,7 @@ impl Keystore {
             master_wrapped_dek_nonce_hex: &self.header.master_wrapped_dek_nonce_hex,
             master_wrapped_dek_ct_hex: &self.header.master_wrapped_dek_ct_hex,
             recovery_salt_hex: &self.header.recovery_salt_hex,
+            recovery_kdf_params: self.header.recovery_kdf_params,
             recovery_wrapped_dek_nonce_hex: &self.header.recovery_wrapped_dek_nonce_hex,
             recovery_wrapped_dek_ct_hex: &self.header.recovery_wrapped_dek_ct_hex,
             payload_nonce_hex,
@@ -1055,6 +1246,7 @@ fn decrypt_payload(
     db_key: &[u8; KEY_LEN],
     nonce_hex: &str,
     ct_hex: &str,
+    aad: &[u8],
 ) -> Result<HashMap<Uuid, KeyRecord>> {
     let nonce = decode_fixed_hex::<NONCE_LEN>(nonce_hex, "payload_nonce")?;
     let ct = decode_hex_vec(ct_hex, "payload_ct")?;
@@ -1066,7 +1258,7 @@ fn decrypt_payload(
                 Nonce::from_slice(&nonce),
                 Payload {
                     msg: ct.as_slice(),
-                    aad: AAD_PAYLOAD,
+                    aad,
                 },
             )
             .map_err(|_| FfenError::AuthenticationFailed)?,
@@ -1074,6 +1266,45 @@ fn decrypt_payload(
 
     let records: HashMap<Uuid, KeyRecord> = serde_json::from_slice(&plaintext)?;
     Ok(records)
+}
+
+/// Reads a keystore file with an upper bound (`MAX_KEYSTORE_BYTES`) to prevent OOM DoS,
+/// with brief retry on Windows transient sharing violations during concurrent atomic rename.
+fn read_bounded(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut attempts = 0u8;
+    let file = loop {
+        match fs::File::open(path) {
+            Ok(f) => break f,
+            Err(e)
+                if cfg!(windows)
+                    && attempts < 5
+                    && e.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(15 * u64::from(attempts)));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > MAX_KEYSTORE_BYTES {
+            return Err(FfenError::InvalidFormat(format!(
+                "Keystore file exceeds maximum permitted size ({} bytes)",
+                MAX_KEYSTORE_BYTES
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    let mut limited = file.take(MAX_KEYSTORE_BYTES + 1);
+    limited.read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_KEYSTORE_BYTES {
+        return Err(FfenError::InvalidFormat(format!(
+            "Keystore file exceeds maximum permitted size ({} bytes)",
+            MAX_KEYSTORE_BYTES
+        )));
+    }
+    Ok(buf)
 }
 
 fn parse_envelope(bytes: &[u8]) -> Result<KeystoreEnvelope> {
@@ -1093,6 +1324,9 @@ fn parse_envelope(bytes: &[u8]) -> Result<KeystoreEnvelope> {
         p_cost: envelope.argon2_p_cost,
     };
     kdf_params.validate()?;
+    if let Some(rkdf) = envelope.recovery_kdf_params {
+        rkdf.validate()?;
+    }
 
     // Validate all envelope hex fields and structural lengths up front so corrupted or truncated
     // backups are rejected before overwriting any destination file.
@@ -1153,12 +1387,14 @@ fn lock_destination(path: &Path) -> Result<fs::File> {
             return Err(FfenError::Keystore("Unsafe keystore lock path".into()));
         }
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(lock_path)?;
     file.try_lock()
         .map_err(|e| FfenError::Keystore(format!("Keystore is in use: {e}")))?;
     Ok(file)
@@ -1180,12 +1416,11 @@ fn same_file_path(a: &Path, b: &Path) -> Result<bool> {
     }
     let a = normalize(a)?;
     let b = normalize(b)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
-        Ok(a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy()))
+        Ok(a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase())
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Ok(a == b)
     }

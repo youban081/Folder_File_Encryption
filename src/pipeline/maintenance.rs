@@ -13,7 +13,6 @@ use crate::pipeline::{
     check_cancelled, decrypt_vault_with_cancel, emit_progress, encrypt_path, EncryptOptions,
     ProgressCallback, TempDirGuard,
 };
-use crate::worker::OriginalDeleteMode;
 
 /// Health state of a single registered vault checked by [`verify_all_vaults`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +72,25 @@ pub fn verify_vault_health(
     Ok(header.entry_id)
 }
 
+/// Performs a deep integrity check on a single `.ffen` / `.evault` file: verifies the outer
+/// AEAD stream, inspects the vault manifest, and confirms every inner layer key is present in
+/// `keystore` without writing any plaintext to disk.
+pub fn verify_vault_deep(
+    vault_path: &Path,
+    keystore: &Keystore,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<Uuid> {
+    let vault_id = verify_vault_health(vault_path, keystore, cancel.as_deref())?;
+    let info = crate::pipeline::inspect_vault_with_cancel(vault_path, keystore, cancel.as_deref())?;
+    if info.vault_id != vault_id {
+        return Err(FfenError::IntegrityCheckFailed(format!(
+            "Manifest vault ID mismatch (outer {vault_id}, inner {})",
+            info.vault_id
+        )));
+    }
+    Ok(vault_id)
+}
+
 /// Performs a read-only integrity check across all vaults registered in `keystore`.
 ///
 /// Each vault's header, keystore key binding, and full AEAD chunk authentication tags are
@@ -95,7 +113,7 @@ pub fn verify_all_vaults(
         emit_progress(
             &progress,
             "verify_all",
-            (idx + 1) as u64,
+            idx as u64,
             total.max(1) as u64,
             format!("Verifying {} ({}/{})", vault.original_name, idx + 1, total),
         );
@@ -136,6 +154,13 @@ pub fn verify_all_vaults(
             vault_path,
             status,
         });
+        emit_progress(
+            &progress,
+            "verify_all",
+            (idx + 1) as u64,
+            total.max(1) as u64,
+            format!("Verified {}/{}", idx + 1, total),
+        );
     }
 
     Ok(report)
@@ -167,9 +192,12 @@ pub fn reencrypt_vault(
 
     check_cancelled(&cancel)?;
 
+    // Keep `delete_mode: None` so decrypted plaintext is NEVER moved to the OS Recycle Bin;
+    // `staging` (`TempDirGuard`) securely cleans up the private workspace on drop.
     let opts = EncryptOptions {
         delete_original: false,
-        delete_mode: Some(OriginalDeleteMode::Trash),
+        delete_mode: None,
+        compress: false,
         cancel,
     };
     let encrypted = encrypt_path(

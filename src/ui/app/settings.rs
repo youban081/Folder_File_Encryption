@@ -69,15 +69,31 @@ impl FfenApp {
                 ui.add_space(12.0);
                 ui.label(tr(lang, "글자 크기:", "Font scale:", "文字サイズ:"));
                 let mut pct = self.font_scale_pct;
-                if ui
-                    .add(egui::Slider::new(&mut pct, 85..=140).suffix("%"))
-                    .changed()
-                {
+                let slider_resp = ui.add(egui::Slider::new(&mut pct, 85..=140).suffix("%"));
+                if slider_resp.changed() {
                     self.font_scale_pct = pct;
                     self.apply_theme_to_ctx(ui.ctx());
+                }
+                if slider_resp.drag_stopped() || slider_resp.lost_focus() {
                     self.save_config();
                 }
             });
+
+            ui.add_space(8.0);
+            if ui
+                .checkbox(
+                    &mut self.compress_vaults,
+                    tr(
+                        lang,
+                        "볼트 생성 전 gzip 압축 적용 (문서·로그 용량 절감, 기본 꺼짐)",
+                        "Compress vault archives with gzip before encryption (saves space, off by default)",
+                        "暗号化前にgzip圧縮を適用 (文書・ログの容量削減、デフォルト無効)",
+                    ),
+                )
+                .changed()
+            {
+                self.save_config();
+            }
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -195,6 +211,7 @@ impl FfenApp {
                     ))
                     .desired_width(360.0),
             );
+            render_password_strength_bar(ui, &self.pw_new, lang);
 
             ui.add_space(6.0);
             ui.label(tr(

@@ -30,10 +30,12 @@ impl FfenApp {
                 WorkerEvent::Locked => {
                     self.unlocked = false;
                     self.clear_vaults();
+                    self.vault_health.clear();
                     self.pending_vault_delete = None;
                     self.vault_preview = None;
                     self.pending_original_delete = None;
                     self.clear_password_change_inputs();
+                    self.pw_show = false;
                     self.pw_change_pending = false;
                     self.pw_change_status = None;
                     self.rk_rotate_pending = false;
@@ -217,6 +219,11 @@ impl FfenApp {
                     self.push_log(level, message);
                 }
                 WorkerEvent::VaultHealthChecked(report) => {
+                    self.vault_health.clear();
+                    for entry in &report.entries {
+                        self.vault_health
+                            .insert(entry.vault_id, entry.status.clone());
+                    }
                     let level = if report.corrupted > 0 {
                         LogLevel::Error
                     } else if report.missing > 0 {
@@ -260,12 +267,15 @@ impl FfenApp {
                 WorkerEvent::Error(msg) => {
                     if !self.unlocked {
                         self.auth.set_error(msg);
-                    } else if self.pw_change_pending {
-                        self.pw_change_pending = false;
-                        self.pw_change_status = Some((false, msg));
-                    } else if self.rk_rotate_pending {
-                        self.rk_rotate_pending = false;
-                        self.rk_rotate_status = Some((false, msg));
+                    } else {
+                        self.push_log(LogLevel::Error, msg.clone());
+                        if self.pw_change_pending {
+                            self.pw_change_pending = false;
+                            self.pw_change_status = Some((false, msg));
+                        } else if self.rk_rotate_pending {
+                            self.rk_rotate_pending = false;
+                            self.rk_rotate_status = Some((false, msg));
+                        }
                     }
                 }
             }
@@ -313,7 +323,8 @@ impl FfenApp {
             return;
         }
 
-        if self.unlocked {
+        // Do not auto-lock while an active encryption/decryption/verification task is running.
+        if self.unlocked && !self.busy {
             if let Some(limit) = self.auto_lock.duration() {
                 if self.last_activity.elapsed() >= limit {
                     let label = self.auto_lock.label_in(self.language);
@@ -345,7 +356,7 @@ impl FfenApp {
                 .collect()
         });
 
-        if dropped.is_empty() || !self.unlocked {
+        if dropped.is_empty() || !self.unlocked || self.active_tab != AppTab::Workspace {
             return;
         }
 
@@ -362,7 +373,8 @@ impl FfenApp {
             return;
         }
 
-        if self.pending_original_delete.is_some()
+        if self.auth.is_recovery_modal_open()
+            || self.pending_original_delete.is_some()
             || self.pending_vault_delete.is_some()
             || self.vault_preview.is_some()
         {
@@ -403,6 +415,7 @@ impl FfenApp {
                 options: EncryptOptions {
                     delete_original: false,
                     delete_mode: self.delete_policy.auto_mode(),
+                    compress: self.compress_vaults,
                     cancel: None,
                 },
             });

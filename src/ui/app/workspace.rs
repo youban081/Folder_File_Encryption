@@ -160,6 +160,7 @@ impl FfenApp {
 
     fn render_controls_card(&mut self, ui: &mut egui::Ui) {
         let lang = self.language;
+        let pal = ThemePalette::for_ctx(ui.ctx());
         section_card(ui, |ui| {
             // Output directory row
             ui.horizontal(|ui| {
@@ -167,12 +168,17 @@ impl FfenApp {
                     RichText::new(tr(lang, "출력 폴더:", "Output Folder:", "出力フォルダ:"))
                         .strong(),
                 );
-                ui.label(
-                    RichText::new(self.output_dir.display().to_string())
-                        .monospace()
-                        .size(12.0)
-                        .color(Color32::from_rgb(203, 213, 225)),
-                );
+                let out_str = self.output_dir.display().to_string();
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&out_str)
+                            .monospace()
+                            .size(12.0)
+                            .color(pal.text_secondary),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&out_str);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add_enabled(
@@ -193,6 +199,12 @@ impl FfenApp {
                             self.output_dir = dir;
                             self.save_config();
                         }
+                    }
+                    if ui
+                        .button(tr(lang, "폴더 열기", "Open Folder", "フォルダを開く"))
+                        .clicked()
+                    {
+                        open_path_in_file_manager(&self.output_dir);
                     }
                 });
             });
@@ -313,6 +325,7 @@ impl FfenApp {
                                 options: EncryptOptions {
                                     delete_original: false,
                                     delete_mode: self.delete_policy.auto_mode(),
+                                    compress: self.compress_vaults,
                                     cancel: None,
                                 },
                             });
@@ -342,6 +355,7 @@ impl FfenApp {
                             options: EncryptOptions {
                                 delete_original: false,
                                 delete_mode: self.delete_policy.auto_mode(),
+                                compress: self.compress_vaults,
                                 cancel: None,
                             },
                         });

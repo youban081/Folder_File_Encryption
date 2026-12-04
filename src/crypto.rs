@@ -83,8 +83,20 @@ pub(crate) fn verify_file_with_cancel(
     key: &Key256,
     cancel: Option<&AtomicBool>,
 ) -> Result<DecryptStats> {
-    let mut reader = CancellableReader::new(BufReader::new(File::open(path)?), cancel);
-    verify_stream(&mut reader, key)
+    verify_file_with_cancel_progress(path, key, cancel, |_| {})
+}
+
+pub(crate) fn verify_file_with_cancel_progress<F: FnMut(u64)>(
+    path: &Path,
+    key: &Key256,
+    cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<DecryptStats> {
+    let src_file = File::open(path)?;
+    let buf_cap = adaptive_io_buf_capacity(&src_file);
+    let mut reader = CancellableReader::new(BufReader::with_capacity(buf_cap, src_file), cancel);
+    let mut sink = io::sink();
+    decrypt_stream(&mut reader, &mut sink, key, on_progress)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -97,20 +109,43 @@ pub(crate) fn encrypt_file_with_cancel(
     id: Uuid,
     cancel: Option<&AtomicBool>,
 ) -> Result<EncryptStats> {
-    let mut reader = CancellableReader::new(BufReader::new(File::open(src)?), cancel);
-    let mut writer = BufWriter::new(File::create(dst)?);
-    let stats = encrypt_stream(
-        &mut reader,
-        &mut writer,
-        key,
-        cipher,
-        layer,
-        id,
-        DEFAULT_CHUNK_SIZE,
-        |_| {},
-    )?;
-    writer.flush()?;
-    Ok(stats)
+    encrypt_file_with_cancel_progress(src, dst, key, cipher, layer, id, cancel, |_| {})
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encrypt_file_with_cancel_progress<F: FnMut(u64)>(
+    src: &Path,
+    dst: &Path,
+    key: &Key256,
+    cipher: CipherSuite,
+    layer: LayerKind,
+    id: Uuid,
+    cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<EncryptStats> {
+    let src_file = File::open(src)?;
+    let buf_cap = adaptive_io_buf_capacity(&src_file);
+    let mut reader = CancellableReader::new(BufReader::with_capacity(buf_cap, src_file), cancel);
+    let mut writer = BufWriter::with_capacity(buf_cap, File::create(dst)?);
+    let res = (|| -> Result<EncryptStats> {
+        let stats = encrypt_stream(
+            &mut reader,
+            &mut writer,
+            key,
+            cipher,
+            layer,
+            id,
+            DEFAULT_CHUNK_SIZE,
+            on_progress,
+        )?;
+        writer.flush()?;
+        Ok(stats)
+    })();
+    if res.is_err() {
+        drop(writer);
+        let _ = std::fs::remove_file(dst);
+    }
+    res
 }
 
 pub(crate) fn decrypt_file_with_cancel(
@@ -119,16 +154,36 @@ pub(crate) fn decrypt_file_with_cancel(
     key: &Key256,
     cancel: Option<&AtomicBool>,
 ) -> Result<DecryptStats> {
-    let mut reader = CancellableReader::new(BufReader::new(File::open(src)?), cancel);
-    let mut writer = BufWriter::new(
+    decrypt_file_with_cancel_progress(src, dst, key, cancel, |_| {})
+}
+
+pub(crate) fn decrypt_file_with_cancel_progress<F: FnMut(u64)>(
+    src: &Path,
+    dst: &Path,
+    key: &Key256,
+    cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<DecryptStats> {
+    let src_file = File::open(src)?;
+    let buf_cap = adaptive_io_buf_capacity(&src_file);
+    let mut reader = CancellableReader::new(BufReader::with_capacity(buf_cap, src_file), cancel);
+    let mut writer = BufWriter::with_capacity(
+        buf_cap,
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(dst)?,
     );
-    let stats = decrypt_stream(&mut reader, &mut writer, key, |_| {})?;
-    writer.flush()?;
-    Ok(stats)
+    let res = (|| -> Result<DecryptStats> {
+        let stats = decrypt_stream(&mut reader, &mut writer, key, on_progress)?;
+        writer.flush()?;
+        Ok(stats)
+    })();
+    if res.is_err() {
+        drop(writer);
+        let _ = std::fs::remove_file(dst);
+    }
+    res
 }
 
 /// Magic header bytes identifying a `.ffen` binary stream.
@@ -434,6 +489,11 @@ pub struct DecryptStats {
 /// Encrypts a plaintext stream into `.ffen` chunked AEAD format.
 ///
 /// `on_progress` is invoked after each chunk with the cumulative plaintext byte count processed.
+///
+/// # Security Invariant
+/// Each call generates a fresh random base nonce and XORs the 64-bit chunk index into the last
+/// 8 bytes. For `CipherSuite::Aes256Gcm` (96-bit nonce), callers **must** use a fresh random
+/// `Key256` per stream rather than reusing a single key across many multi-chunk streams.
 #[allow(clippy::too_many_arguments)]
 pub fn encrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
     reader: &mut R,
@@ -585,7 +645,7 @@ pub fn decrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
     debug_assert!(header_len + 9 <= aad_buf.len());
     aad_buf[..header_len].copy_from_slice(&header_raw[..header_len]);
 
-    let mut ct_buf = Zeroizing::new(Vec::new());
+    let mut ct_buf = Zeroizing::new(vec![0u8; max_ct_len]);
 
     loop {
         let ct_len = u32::from_le_bytes(next_len_bytes) as usize;
@@ -595,8 +655,8 @@ pub fn decrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
             )));
         }
 
-        ct_buf.resize(ct_len, 0);
-        read_exact_checked(reader, &mut ct_buf, "chunk ciphertext")?;
+        let chunk_slice = &mut ct_buf[..ct_len];
+        read_exact_checked(reader, chunk_slice, "chunk ciphertext")?;
 
         let lookahead = read_u32_or_eof(reader)?;
         let is_final = lookahead.is_none();
@@ -611,7 +671,7 @@ pub fn decrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
         let aad = &aad_buf[..header_len + 9];
 
         let pt_len = ct_len - AEAD_TAG_LEN;
-        let (pt_buf, tag_slice) = ct_buf.split_at_mut(pt_len);
+        let (pt_buf, tag_slice) = chunk_slice.split_at_mut(pt_len);
         let tag: &[u8; AEAD_TAG_LEN] = (&*tag_slice)
             .try_into()
             .expect("tag_slice length is always AEAD_TAG_LEN");
@@ -673,41 +733,32 @@ pub fn encrypt_file(
     layer_kind: LayerKind,
     entry_id: Uuid,
 ) -> Result<EncryptStats> {
-    let src_file = File::open(src)?;
-    let buf_cap = adaptive_io_buf_capacity(&src_file);
-    let mut reader = BufReader::with_capacity(buf_cap, src_file);
-    let mut writer = BufWriter::with_capacity(buf_cap, File::create(dst)?);
-    let stats = encrypt_stream(
-        &mut reader,
-        &mut writer,
-        key,
-        cipher,
-        layer_kind,
-        entry_id,
-        DEFAULT_CHUNK_SIZE,
-        |_| {},
-    )?;
-    writer.flush()?;
-    Ok(stats)
+    encrypt_file_with_cancel(src, dst, key, cipher, layer_kind, entry_id, None)
 }
 
 /// Decrypts `.ffen` file `src` into `dst`.
+///
+/// Removes `dst` if decryption fails so partial unverified plaintext is not left behind.
 pub fn decrypt_file(src: &Path, dst: &Path, key: &Key256) -> Result<DecryptStats> {
     let src_file = File::open(src)?;
     let buf_cap = adaptive_io_buf_capacity(&src_file);
     let mut reader = BufReader::with_capacity(buf_cap, src_file);
     let mut writer = BufWriter::with_capacity(buf_cap, File::create(dst)?);
-    let stats = decrypt_stream(&mut reader, &mut writer, key, |_| {})?;
-    writer.flush()?;
-    Ok(stats)
+    let res = (|| -> Result<DecryptStats> {
+        let stats = decrypt_stream(&mut reader, &mut writer, key, |_| {})?;
+        writer.flush()?;
+        Ok(stats)
+    })();
+    if res.is_err() {
+        drop(writer);
+        let _ = std::fs::remove_file(dst);
+    }
+    res
 }
 
 /// Verifies a `.ffen` file on disk without writing plaintext output.
 pub fn verify_file(path: &Path, key: &Key256) -> Result<DecryptStats> {
-    let src_file = File::open(path)?;
-    let buf_cap = adaptive_io_buf_capacity(&src_file);
-    let mut reader = BufReader::with_capacity(buf_cap, src_file);
-    verify_stream(&mut reader, key)
+    verify_file_with_cancel(path, key, None)
 }
 
 enum AeadCipher {

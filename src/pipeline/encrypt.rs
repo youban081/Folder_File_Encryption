@@ -130,8 +130,9 @@ pub fn encrypt_single_file(
     )?;
     ensure_sufficient_disk_space(output_dir, estimated_vault, "output directory")?;
 
-    // Pre-create FolderContainer key (DEK_1) and File key (FEK_1) in Keystore and persist once
-    // before any ciphertext is written.
+    // Pre-create FolderContainer key (DEK_1) and File key (FEK_1) in memory only;
+    // persist atomically ONLY after encryption and verification succeed so failures/cancellations
+    // never leave orphaned records in `keystore.ffen.db`.
     let (folder_id, dek_bytes) = keystore.generate_key_unsaved(
         KeyEntryKind::Folder,
         CipherSuite::Aes256Gcm.as_str(),
@@ -155,27 +156,36 @@ pub fn encrypt_single_file(
         }
     };
     let fek_key = Key256::from_bytes(*fek_bytes);
+    let created_ids = [folder_id, file_id];
 
-    if let Err(e) = keystore.save() {
-        keystore.remove_records_unsaved(&[folder_id, file_id]);
-        return Err(e);
-    }
-
-    let temp_dir = TempDirGuard::new("enc_file")?;
+    let temp_dir = match TempDirGuard::new("enc_file") {
+        Ok(guard) => guard,
+        Err(e) => {
+            keystore.remove_records_unsaved(&created_ids);
+            return Err(e);
+        }
+    };
 
     // Layer 1: Streaming-encrypt original file into <temp_dir>/<file_uuid>.enc.
-    check_cancelled(&options.cancel)?;
+    if let Err(e) = check_cancelled(&options.cancel) {
+        keystore.remove_records_unsaved(&created_ids);
+        return Err(e);
+    }
+    let total_bytes = src_size.max(1);
     emit_progress(
         &progress,
         "layer1_file",
         0,
-        1,
+        total_bytes,
         format!("Encrypting file: {original_name}"),
     );
 
     let enc_filename = format!("{file_id}.enc");
     let enc_file_path = temp_dir.path().join(&enc_filename);
-    let file_stats = crypto::encrypt_file_with_cancel(
+    let throttle = ProgressThrottle::new();
+    let progress_ref = &progress;
+    let name_ref = &original_name;
+    let file_stats = match crypto::encrypt_file_with_cancel_progress(
         src,
         &enc_file_path,
         &fek_key,
@@ -183,9 +193,28 @@ pub fn encrypt_single_file(
         LayerKind::File,
         file_id,
         options.cancel.as_deref(),
-    )?;
+        |done_bytes| {
+            let clamped = done_bytes.min(total_bytes);
+            if throttle.should_emit(clamped, total_bytes) {
+                emit_progress(
+                    progress_ref,
+                    "layer1_file",
+                    clamped,
+                    total_bytes,
+                    format!("Encrypting file: {name_ref}"),
+                );
+            }
+        },
+    ) {
+        Ok(stats) => stats,
+        Err(e) => {
+            keystore.remove_records_unsaved(&created_ids);
+            return Err(e);
+        }
+    };
     let file_sha256_hex = hex::encode(file_stats.plaintext_sha256);
     if initial_snapshot.sha256 != file_stats.plaintext_sha256 {
+        keystore.remove_records_unsaved(&created_ids);
         return Err(FfenError::IntegrityCheckFailed(
             "Source changed during encryption; original retained".into(),
         ));
@@ -194,13 +223,16 @@ pub fn encrypt_single_file(
     emit_progress(
         &progress,
         "layer1_file",
-        1,
-        1,
+        total_bytes,
+        total_bytes,
         format!("Encrypted file: {original_name}"),
     );
 
     // Pack manifest.json + <file_uuid>.enc into tar container.
-    check_cancelled(&options.cancel)?;
+    if let Err(e) = check_cancelled(&options.cancel) {
+        keystore.remove_records_unsaved(&created_ids);
+        return Err(e);
+    }
     emit_progress(
         &progress,
         "layer2_container",
@@ -226,8 +258,14 @@ pub fn encrypt_single_file(
     // Layer 2: Stream tar container (manifest.json + <file_uuid>.enc) directly into AES-256-GCM
     // encryptor writing to a same-directory temp file, then atomically rename after verification
     // and Keystore persistence.
-    check_cancelled(&options.cancel)?;
-    create_output_dir(output_dir)?;
+    if let Err(e) = check_cancelled(&options.cancel) {
+        keystore.remove_records_unsaved(&created_ids);
+        return Err(e);
+    }
+    if let Err(e) = create_output_dir(output_dir) {
+        keystore.remove_records_unsaved(&created_ids);
+        return Err(e);
+    }
     let short_uuid = short_uuid(folder_id);
     let vault_path = output_dir.join(format!("{safe_stem}_{short_uuid}.ffen"));
     let mut tmp_vault = TempFileGuard::new(output_dir.join(format!(
@@ -235,7 +273,7 @@ pub fn encrypt_single_file(
         Uuid::new_v4()
     )));
 
-    let folder_stats = pack_and_encrypt_tar(
+    let folder_stats = match pack_and_encrypt_tar(
         tmp_vault.path(),
         FOLDER_MANIFEST_FILENAME,
         &manifest,
@@ -247,9 +285,15 @@ pub fn encrypt_single_file(
         CipherSuite::Aes256Gcm,
         LayerKind::FolderContainer,
         folder_id,
+        options.compress,
         options.cancel.as_deref(),
-    )
-    .map_err(|e| attach_output_path_context(e, &vault_path))?;
+    ) {
+        Ok(stats) => stats,
+        Err(e) => {
+            keystore.remove_records_unsaved(&created_ids);
+            return Err(attach_output_path_context(e, &vault_path));
+        }
+    };
 
     emit_progress(
         &progress,
@@ -260,21 +304,30 @@ pub fn encrypt_single_file(
     );
 
     // Integrity verification: AEAD + SHA-256 verification of the temp .ffen file before publishing.
-    check_cancelled(&options.cancel)?;
+    if let Err(e) = check_cancelled(&options.cancel) {
+        keystore.remove_records_unsaved(&created_ids);
+        return Err(e);
+    }
     emit_progress(&progress, "verify", 0, 1, "Verifying vault integrity");
 
-    verify_encrypted_vault(
+    if let Err(e) = verify_encrypted_vault(
         tmp_vault.path(),
         &dek_key,
         folder_id,
         &folder_stats,
         options.cancel.as_deref(),
-    )?;
+    ) {
+        keystore.remove_records_unsaved(&created_ids);
+        return Err(e);
+    }
 
     emit_progress(&progress, "verify", 1, 1, "Vault integrity verified");
 
     // Check cancellation before updating keystore and publishing.
-    check_cancelled(&options.cancel)?;
+    if let Err(e) = check_cancelled(&options.cancel) {
+        keystore.remove_records_unsaved(&created_ids);
+        return Err(e);
+    }
 
     // Update Keystore records in a single batch and persist durably before publishing & deleting original.
     keystore.update_record_unsaved(
@@ -291,11 +344,15 @@ pub fn encrypt_single_file(
         Some(vault_path.to_string_lossy().into_owned()),
         vec![file_id],
     )?;
-    keystore.save()?;
+    if let Err(e) = keystore.save() {
+        keystore.remove_records_unsaved(&created_ids);
+        return Err(e);
+    }
 
-    check_cancelled(&options.cancel)?;
-    crate::secure_fs::publish_new(tmp_vault.path(), &vault_path)
-        .map_err(|e| attach_output_path_context(FfenError::Io(e), &vault_path))?;
+    if let Err(e) = crate::secure_fs::publish_new(tmp_vault.path(), &vault_path) {
+        let _ = keystore.delete_vault_record(folder_id);
+        return Err(attach_output_path_context(FfenError::Io(e), &vault_path));
+    }
     tmp_vault.disarm();
 
     // ONLY after 100% AEAD + SHA-256 verification, Keystore save, and atomic vault publish succeed,
@@ -527,19 +584,25 @@ pub fn encrypt_folder(
         });
     }
 
-    if let Err(e) = keystore.save() {
+    let temp_dir = match TempDirGuard::new("enc_folder") {
+        Ok(guard) => guard,
+        Err(e) => {
+            keystore.remove_records_unsaved(&generated_ids);
+            return Err(e);
+        }
+    };
+    let inner_dir = temp_dir.path().join("inner");
+    let outer_dir = temp_dir.path().join("outer");
+    if let Err(e) = fs::create_dir_all(&inner_dir).and_then(|_| fs::create_dir_all(&outer_dir)) {
+        keystore.remove_records_unsaved(&generated_ids);
+        return Err(e.into());
+    }
+
+    // Step 3: Layer 1 — Encrypt all files in parallel with rayon.
+    if let Err(e) = check_cancelled(&options.cancel) {
         keystore.remove_records_unsaved(&generated_ids);
         return Err(e);
     }
-
-    let temp_dir = TempDirGuard::new("enc_folder")?;
-    let inner_dir = temp_dir.path().join("inner");
-    let outer_dir = temp_dir.path().join("outer");
-    fs::create_dir_all(&inner_dir)?;
-    fs::create_dir_all(&outer_dir)?;
-
-    // Step 3: Layer 1 — Encrypt all files in parallel with rayon.
-    check_cancelled(&options.cancel)?;
     let total_files = file_tasks.len() as u64;
     emit_progress(
         &progress,
@@ -568,7 +631,7 @@ pub fn encrypt_folder(
         plaintext_sha256_hex: String,
     }
 
-    let mut encrypted_files: Vec<EncryptedFileOutput> = file_tasks
+    let encrypted_files_res: Result<Vec<EncryptedFileOutput>> = file_tasks
         .into_par_iter()
         .map(|task| -> Result<EncryptedFileOutput> {
             check_cancelled(&options.cancel)?;
@@ -660,10 +723,20 @@ pub fn encrypt_folder(
                 plaintext_sha256_hex: hex::encode(stats.plaintext_sha256),
             })
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>();
+    let mut encrypted_files = match encrypted_files_res {
+        Ok(files) => files,
+        Err(e) => {
+            keystore.remove_records_unsaved(&generated_ids);
+            return Err(e);
+        }
+    };
 
     // Step 4: Layer 2 — Pack manifest.json + <file_uuid>.enc into folder.tar and encrypt with DEK_1.
-    check_cancelled(&options.cancel)?;
+    if let Err(e) = check_cancelled(&options.cancel) {
+        keystore.remove_records_unsaved(&generated_ids);
+        return Err(e);
+    }
     emit_progress(
         &progress,
         "layer2_container",
@@ -714,7 +787,7 @@ pub fn encrypt_folder(
 
     let inner_vault_filename = format!("{folder_id}.ffen");
     let inner_vault_path = outer_dir.join(&inner_vault_filename);
-    let folder_stats = pack_and_encrypt_tar(
+    let folder_stats = match pack_and_encrypt_tar(
         &inner_vault_path,
         FOLDER_MANIFEST_FILENAME,
         &folder_manifest,
@@ -723,9 +796,17 @@ pub fn encrypt_folder(
         CipherSuite::Aes256Gcm,
         LayerKind::FolderContainer,
         folder_id,
+        options.compress,
         options.cancel.as_deref(),
-    )?;
-    // Release in-memory Layer 1 buffers promptly before Layer 3 and verification.
+    ) {
+        Ok(stats) => stats,
+        Err(e) => {
+            keystore.remove_records_unsaved(&generated_ids);
+            return Err(e);
+        }
+    };
+    // Release both in-memory and on-disk Layer 1 staging artifacts promptly before Layer 3
+    // to reduce peak temporary disk usage from ~3x to ~2x.
     drop(tar_items);
     for item in &mut encrypted_files {
         if let EncryptedPayload::Memory { bytes, reserved } = &mut item.payload {
@@ -734,6 +815,7 @@ pub fn encrypt_folder(
             *reserved = 0;
         }
     }
+    let _ = fs::remove_dir_all(&inner_dir);
 
     emit_progress(
         &progress,
@@ -744,7 +826,10 @@ pub fn encrypt_folder(
     );
 
     // Step 5: Layer 3 — Stream outer_manifest.json + <folder_uuid>.ffen tar directly into DEK_outer.
-    check_cancelled(&options.cancel)?;
+    if let Err(e) = check_cancelled(&options.cancel) {
+        keystore.remove_records_unsaved(&generated_ids);
+        return Err(e);
+    }
     emit_progress(
         &progress,
         "layer3_outer",
@@ -760,8 +845,14 @@ pub fn encrypt_folder(
         root_name: root_name.clone(),
     };
 
-    check_cancelled(&options.cancel)?;
-    create_output_dir(output_dir)?;
+    if let Err(e) = check_cancelled(&options.cancel) {
+        keystore.remove_records_unsaved(&generated_ids);
+        return Err(e);
+    }
+    if let Err(e) = create_output_dir(output_dir) {
+        keystore.remove_records_unsaved(&generated_ids);
+        return Err(e);
+    }
     let short_id = short_uuid(outer_id);
     let vault_path = output_dir.join(format!("{safe_folder_name}_{short_id}.ffen"));
     let mut tmp_vault = TempFileGuard::new(output_dir.join(format!(
@@ -769,7 +860,7 @@ pub fn encrypt_folder(
         Uuid::new_v4()
     )));
 
-    let outer_stats = pack_and_encrypt_tar(
+    let outer_stats = match pack_and_encrypt_tar(
         tmp_vault.path(),
         OUTER_MANIFEST_FILENAME,
         &outer_manifest,
@@ -781,28 +872,44 @@ pub fn encrypt_folder(
         CipherSuite::XChaCha20Poly1305,
         LayerKind::OuterWrapper,
         outer_id,
+        false, // Outer layer wraps already-encrypted/compressed inner vault
         options.cancel.as_deref(),
-    )
-    .map_err(|e| attach_output_path_context(e, &vault_path))?;
+    ) {
+        Ok(stats) => stats,
+        Err(e) => {
+            keystore.remove_records_unsaved(&generated_ids);
+            return Err(attach_output_path_context(e, &vault_path));
+        }
+    };
+    let _ = fs::remove_dir_all(&outer_dir);
 
     emit_progress(&progress, "layer3_outer", 1, 1, "Encrypted outer wrapper");
 
     // Step 6: Integrity verification of the temp .ffen file before publishing.
-    check_cancelled(&options.cancel)?;
+    if let Err(e) = check_cancelled(&options.cancel) {
+        keystore.remove_records_unsaved(&generated_ids);
+        return Err(e);
+    }
     emit_progress(&progress, "verify", 0, 1, "Verifying vault integrity");
 
-    verify_encrypted_vault(
+    if let Err(e) = verify_encrypted_vault(
         tmp_vault.path(),
         &dek_outer_key,
         outer_id,
         &outer_stats,
         options.cancel.as_deref(),
-    )?;
+    ) {
+        keystore.remove_records_unsaved(&generated_ids);
+        return Err(e);
+    }
 
     emit_progress(&progress, "verify", 1, 1, "Vault integrity verified");
 
     // Check cancellation before updating keystore and publishing.
-    check_cancelled(&options.cancel)?;
+    if let Err(e) = check_cancelled(&options.cancel) {
+        keystore.remove_records_unsaved(&generated_ids);
+        return Err(e);
+    }
 
     // Step 7: Update all Keystore records in a single batch and persist durably before publishing & deleting original.
     let file_count = encrypted_files.len();
@@ -832,11 +939,15 @@ pub fn encrypt_folder(
         vec![folder_id],
     )?;
 
-    keystore.save()?;
+    if let Err(e) = keystore.save() {
+        keystore.remove_records_unsaved(&generated_ids);
+        return Err(e);
+    }
 
-    check_cancelled(&options.cancel)?;
-    crate::secure_fs::publish_new(tmp_vault.path(), &vault_path)
-        .map_err(|e| attach_output_path_context(FfenError::Io(e), &vault_path))?;
+    if let Err(e) = crate::secure_fs::publish_new(tmp_vault.path(), &vault_path) {
+        let _ = keystore.delete_vault_record(outer_id);
+        return Err(attach_output_path_context(FfenError::Io(e), &vault_path));
+    }
     tmp_vault.disarm();
 
     // Step 8: ONLY after 100% AEAD + SHA-256 verification, Keystore save, and atomic vault publish succeed,

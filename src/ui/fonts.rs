@@ -266,6 +266,71 @@ pub fn configure_theme(ctx: &egui::Context) {
     configure_theme_with_options(ctx, ThemeMode::Dark, 1.0);
 }
 
+/// Semantic color palette that adapts cleanly to both Dark and Light themes.
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePalette {
+    pub dark: bool,
+    pub card_bg: Color32,
+    pub card_stroke: Color32,
+    pub inset_bg: Color32,
+    pub header_bg: Color32,
+    pub text_primary: Color32,
+    pub text_secondary: Color32,
+    pub text_muted: Color32,
+    pub accent: Color32,
+    pub accent_fg: Color32,
+    pub success: Color32,
+    pub warning: Color32,
+    pub danger: Color32,
+    pub danger_bg: Color32,
+    pub warn_bg: Color32,
+    pub warn_fg: Color32,
+}
+
+impl ThemePalette {
+    pub fn for_ctx(ctx: &egui::Context) -> Self {
+        if ctx.style().visuals.dark_mode {
+            Self {
+                dark: true,
+                card_bg: Color32::from_rgb(22, 27, 37),
+                card_stroke: Color32::from_rgb(44, 52, 68),
+                inset_bg: Color32::from_rgb(14, 18, 26),
+                header_bg: Color32::from_rgb(19, 23, 32),
+                text_primary: Color32::from_rgb(241, 245, 249),
+                text_secondary: Color32::from_rgb(203, 213, 225),
+                text_muted: Color32::from_rgb(148, 163, 184),
+                accent: Color32::from_rgb(45, 212, 191),
+                accent_fg: Color32::from_rgb(10, 20, 24),
+                success: Color32::from_rgb(52, 211, 153),
+                warning: Color32::from_rgb(251, 191, 36),
+                danger: Color32::from_rgb(248, 113, 113),
+                danger_bg: Color32::from_rgb(66, 20, 26),
+                warn_bg: Color32::from_rgb(66, 44, 16),
+                warn_fg: Color32::from_rgb(254, 243, 199),
+            }
+        } else {
+            Self {
+                dark: false,
+                card_bg: Color32::from_rgb(255, 255, 255),
+                card_stroke: Color32::from_rgb(203, 213, 225),
+                inset_bg: Color32::from_rgb(241, 245, 249),
+                header_bg: Color32::from_rgb(255, 255, 255),
+                text_primary: Color32::from_rgb(15, 23, 42),
+                text_secondary: Color32::from_rgb(51, 65, 85),
+                text_muted: Color32::from_rgb(100, 116, 139),
+                accent: Color32::from_rgb(13, 148, 136),
+                accent_fg: Color32::from_rgb(255, 255, 255),
+                success: Color32::from_rgb(5, 150, 105),
+                warning: Color32::from_rgb(217, 119, 6),
+                danger: Color32::from_rgb(220, 38, 38),
+                danger_bg: Color32::from_rgb(254, 226, 226),
+                warn_bg: Color32::from_rgb(254, 243, 199),
+                warn_fg: Color32::from_rgb(120, 53, 15),
+            }
+        }
+    }
+}
+
 /// Applies the selected light or dark theme and accessibility font scale (`0.85..=1.40`).
 pub fn configure_theme_with_options(ctx: &egui::Context, theme: ThemeMode, font_scale: f32) {
     let scale = font_scale.clamp(0.85, 1.40);
@@ -328,17 +393,9 @@ pub fn configure_theme_with_options(ctx: &egui::Context, theme: ThemeMode, font_
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
     style.spacing.window_margin = egui::Margin::same(14);
-    for font_id in style.text_styles.values_mut() {
-        let base = match font_id.size.round() as i32 {
-            ..=10 => 10.0,
-            11..=13 => 12.5,
-            14..=16 => 14.0,
-            17..=20 => 18.0,
-            _ => 22.0,
-        };
-        font_id.size = base * scale;
-    }
     ctx.set_style(style);
+    // Apply linear, reversible UI/font scaling via `set_zoom_factor` alone (never mutate
+    // `text_styles` cumulatively on top of zoom_factor).
     ctx.set_zoom_factor(scale);
 }
 

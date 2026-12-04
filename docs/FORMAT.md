@@ -52,13 +52,41 @@ Immediately following the header is a sequence of 1 or more authenticated chunks
 
 ## 2. Keystore Envelope Format (`FFEN_KEYSTORE_V1`)
 
-`keystore.ffen.db` is a UTF-8 JSON envelope updated atomically via same-directory temp file + `sync_all()` + `rename`:
+`keystore.ffen.db` is a UTF-8 JSON envelope updated atomically via same-directory temp file + `sync_all()` + `rename` under an OS-locked `<db>.lock` sidecar (maximum accepted file size: 64 MiB):
 
 - `magic`: `"FFEN_KEYSTORE_V1"`
-- `argon2_salt_hex`, `recovery_salt_hex`: 16-byte random salts (32 hex chars)
+- `schema_version`: optional `u32` (`0` for legacy v1 envelopes, `2` for header-bound envelopes)
+- `header_bound_aad`: optional `bool` — when `true`, the payload AAD is `"FFEN_KEYSTORE_V1:payload_bound:" || SHA-256(canonical header fields)` to prevent cross-slot rollback/splicing; when absent/`false`, legacy AAD `"FFEN_KEYSTORE_V1:payload"` is used for v1 compatibility.
+- `argon2_salt_hex`, `recovery_salt_hex`: 16-byte random salts (32 hex chars). Master and recovery KEKs are derived via `Argon2id v0x13` (32-byte output); recovery key input is the raw 32-byte value decoded from the uppercase hyphenated hex string (`XXXXXXXX-XXXXXXXX-...`).
 - `argon2_m_cost`: KiB memory cost — default `65536` (64 MiB), validated range `[16384, 1048576]`
 - `argon2_t_cost`: iterations — default `3`, validated range `[2, 32]`
 - `argon2_p_cost`: parallelism — default `1`, validated range `[1, 16]` (with `m_cost >= 8 * p_cost`)
+- `recovery_kdf_params`: optional `{ m_cost, t_cost, p_cost }` object allowing independent KDF parameters for the recovery slot when the master KDF is upgraded.
 - `master_wrapped_dek_nonce_hex`, `recovery_wrapped_dek_nonce_hex`: 12-byte AES-256-GCM nonces (24 hex chars)
 - `master_wrapped_dek_ct_hex`, `recovery_wrapped_dek_ct_hex`: 48-byte ciphertexts (32-byte `DB_KEY` + 16-byte tag), authenticated with AAD `FFEN_KEYSTORE_V1:master_dek` and `FFEN_KEYSTORE_V1:recovery_dek`
-- `payload_nonce_hex`, `payload_ct_hex`: AES-256-GCM encrypted JSON map of `Uuid -> KeyRecord`, authenticated with AAD `FFEN_KEYSTORE_V1:payload`
+- `payload_nonce_hex`, `payload_ct_hex`: AES-256-GCM encrypted JSON map of `Uuid -> KeyRecord` (`{ id, kind, algorithm, original_name, original_rel_path, key_hex, nonce_hex, plaintext_sha256, created_at, parent_id, vault_path, children }`)
+
+---
+
+## 3. Container Manifest Schemas & Optional Compression
+
+- **Optional gzip compression:** Layer 2 (`FolderContainer`) TAR streams may optionally be gzip-compressed (`0x1F 0x8B` magic) prior to AEAD encryption; decryptors transparently detect gzip magic on the authenticated plaintext stream.
+- **`manifest.json`** (always the first TAR entry in `FolderContainer`):
+  - `{ version: 1, root_name, is_single_file, entries: [{ entry_id, enc_filename, rel_path, plaintext_size, plaintext_sha256 }], empty_dirs: [...] }`
+- **`outer_manifest.json`** (always the first TAR entry in `OuterWrapper`):
+  - `{ version: 1, inner_vault_id, inner_vault_filename, root_name }`
+
+---
+
+## 4. Standalone Passphrase Format (`FFENP1`, `.ffenp`)
+
+Keystore-independent single-file vault encrypted directly from a passphrase:
+
+| Offset | Size (bytes) | Field | Type / Values |
+|---:|---:|---|---|
+| 0 | 6 | `magic` | ASCII `b"FFENP1"` |
+| 6 | 4 | `m_cost` | `u32` LE Argon2id memory cost (KiB, validated `[16384, 1048576]`) |
+| 10 | 4 | `t_cost` | `u32` LE Argon2id iterations (validated `[2, 32]`) |
+| 14 | 4 | `p_cost` | `u32` LE Argon2id parallelism (validated `[1, 16]`) |
+| 18 | 16 | `salt` | 16-byte CSPRNG salt |
+| 34 | var | `stream` | Standard `FFEN` v1 chunked `XChaCha20-Poly1305` stream (`LayerKind::File`) keyed by `Argon2id v0x13(passphrase, salt)` |

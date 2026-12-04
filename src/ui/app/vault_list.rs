@@ -5,9 +5,10 @@ use super::*;
 impl FfenApp {
     pub(super) fn render_vault_list(&mut self, ui: &mut egui::Ui) {
         let lang = self.language;
+        let pal = ThemePalette::for_ctx(ui.ctx());
         section_card(ui, |ui| {
             let mut search_changed = false;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!(
                         "{} ({})",
@@ -16,7 +17,7 @@ impl FfenApp {
                     ))
                     .size(14.5)
                     .strong()
-                    .color(Color32::WHITE),
+                    .color(pal.text_primary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
@@ -50,24 +51,82 @@ impl FfenApp {
                         self.send_command(WorkerCommand::VerifyAllVaults);
                     }
 
-                    if !self.vault_search.is_empty() && ui.small_button("✕").clicked() {
+                    let sort_label = match self.vault_sort {
+                        VaultSort::Newest => tr(lang, "최신순", "Newest", "新しい順"),
+                        VaultSort::NameAsc => tr(lang, "이름 (A-Z)", "Name (A-Z)", "名前 (昇順)"),
+                        VaultSort::NameDesc => tr(lang, "이름 (Z-A)", "Name (Z-A)", "名前 (降順)"),
+                    };
+                    egui::ComboBox::from_id_salt("vault_sort_selector")
+                        .selected_text(sort_label)
+                        .width(96.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(
+                                    &mut self.vault_sort,
+                                    VaultSort::Newest,
+                                    tr(lang, "최신순", "Newest", "新しい順"),
+                                )
+                                .changed()
+                            {
+                                search_changed = true;
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut self.vault_sort,
+                                    VaultSort::NameAsc,
+                                    tr(lang, "이름 (A-Z)", "Name (A-Z)", "名前 (昇順)"),
+                                )
+                                .changed()
+                            {
+                                search_changed = true;
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut self.vault_sort,
+                                    VaultSort::NameDesc,
+                                    tr(lang, "이름 (Z-A)", "Name (Z-A)", "名前 (降順)"),
+                                )
+                                .changed()
+                            {
+                                search_changed = true;
+                            }
+                        });
+
+                    if ui
+                        .checkbox(
+                            &mut self.vault_only_missing,
+                            tr(lang, "누락만", "Missing", "不在のみ"),
+                        )
+                        .changed()
+                    {
+                        search_changed = true;
+                    }
+
+                    if !self.vault_search.is_empty()
+                        && ui
+                            .small_button("✕")
+                            .on_hover_text(tr(lang, "검색어 지우기", "Clear search", "検索をクリア"))
+                            .clicked()
+                    {
                         self.vault_search.clear();
                         search_changed = true;
                     }
 
-                    if ui
-                        .add(
-                            TextEdit::singleline(&mut self.vault_search)
-                                .hint_text(tr(
-                                    lang,
-                                    "볼트 검색 (이름 또는 경로)...",
-                                    "Search vaults (name or path)...",
-                                    "ボルトを検索 (名前またはパス)...",
-                                ))
-                                .desired_width(240.0),
-                        )
-                        .changed()
-                    {
+                    let search_resp = ui.add(
+                        TextEdit::singleline(&mut self.vault_search)
+                            .hint_text(tr(
+                                lang,
+                                "볼트 검색 (Ctrl+F)...",
+                                "Search vaults (Ctrl+F)...",
+                                "ボルトを検索 (Ctrl+F)...",
+                            ))
+                            .desired_width(180.0),
+                    );
+                    if self.focus_vault_search {
+                        search_resp.request_focus();
+                        self.focus_vault_search = false;
+                    }
+                    if search_resp.changed() {
                         search_changed = true;
                     }
                 });
@@ -146,8 +205,8 @@ impl FfenApp {
                         };
 
                         Frame::new()
-                            .fill(Color32::from_rgb(17, 21, 30))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 62)))
+                            .fill(pal.inset_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.card_stroke))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(12, 8))
                             .show(ui, |ui| {
@@ -159,9 +218,40 @@ impl FfenApp {
                                                 RichText::new(&vault.original_name)
                                                     .size(14.0)
                                                     .strong()
-                                                    .color(Color32::WHITE),
+                                                    .color(pal.text_primary),
                                             );
                                             status_badge(ui, layer_label, badge_bg, badge_fg);
+                                            if let Some(health) = self.vault_health.get(&vault_id) {
+                                                match health {
+                                                    VaultHealthStatus::Healthy => status_badge(
+                                                        ui,
+                                                        tr(lang, "✓ 정상", "✓ OK", "✓ 正常"),
+                                                        if pal.dark {
+                                                            Color32::from_rgb(16, 62, 52)
+                                                        } else {
+                                                            Color32::from_rgb(209, 250, 229)
+                                                        },
+                                                        pal.success,
+                                                    ),
+                                                    VaultHealthStatus::MissingPath
+                                                    | VaultHealthStatus::MissingFile => {
+                                                        status_badge(
+                                                            ui,
+                                                            tr(lang, "! 누락", "! Missing", "! 不在"),
+                                                            pal.warn_bg,
+                                                            pal.warning,
+                                                        )
+                                                    }
+                                                    VaultHealthStatus::Corrupted(_) => {
+                                                        status_badge(
+                                                            ui,
+                                                            tr(lang, "✕ 손상", "✕ Corrupt", "✕ 破損"),
+                                                            pal.danger_bg,
+                                                            pal.danger,
+                                                        )
+                                                    }
+                                                }
+                                            }
                                             ui.label(
                                                 RichText::new(&vault.algorithm)
                                                     .monospace()

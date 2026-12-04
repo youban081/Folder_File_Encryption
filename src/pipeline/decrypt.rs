@@ -85,19 +85,14 @@ pub(crate) fn inspect_vault_with_cancel(
     let dek_bytes = keystore.get_key(container_header.entry_id)?;
     let dek_key = Key256::from_bytes(*dek_bytes);
 
-    let inner_unpacked_dir = temp_dir.path().join("inner_unpacked");
-    let mut unpacked_inmem =
-        decrypt_and_unpack_tar_flat(&container_path, &inner_unpacked_dir, &dek_key, true, cancel)?;
-
-    let manifest_bytes = if let Some(bytes) = unpacked_inmem.remove(FOLDER_MANIFEST_FILENAME) {
-        bytes
-    } else {
-        fs::read(inner_unpacked_dir.join(FOLDER_MANIFEST_FILENAME)).map_err(|e| {
-            FfenError::InvalidFormat(format!(
-                "Missing or unreadable {FOLDER_MANIFEST_FILENAME}: {e}"
-            ))
-        })?
-    };
+    // Fast manifest-only inspection: stop reading the TAR stream right after `manifest.json`
+    // without unpacking any `.enc` payloads to disk.
+    let manifest_bytes = decrypt_and_read_manifest_only(
+        &container_path,
+        &dek_key,
+        FOLDER_MANIFEST_FILENAME,
+        cancel,
+    )?;
     let manifest: FolderManifest = serde_json::from_slice(&manifest_bytes)?;
     if manifest.version != MANIFEST_VERSION {
         return Err(FfenError::InvalidFormat(format!(
@@ -189,6 +184,10 @@ fn decrypt_vault_internal(
         Some(output_dir.to_path_buf())
     });
     create_output_dir(output_dir)?;
+    if let Ok(meta) = fs::metadata(vault_path) {
+        let estimated = meta.len().saturating_mul(2).saturating_add(1024 * 1024);
+        ensure_sufficient_disk_space(output_dir, estimated, "output directory")?;
+    }
     let temp_dir = TempDirGuard::new_in(output_dir)?;
 
     match header.layer_kind {
@@ -328,27 +327,60 @@ fn decrypt_folder_container(
     let dek_key = Key256::from_bytes(*dek_bytes);
 
     let inner_unpacked_dir = ctx.temp_root.join("inner_unpacked");
-    let mut unpacked_inmem = decrypt_and_unpack_tar_flat(
-        container_path,
-        &inner_unpacked_dir,
-        &dek_key,
-        true,
-        ctx.cancel.as_deref(),
-    )?;
+    let (manifest, mut unpacked_inmem) = if let Some(selected) = ctx.selected_rel_paths {
+        // Selective decryption: read manifest first, then unpack ONLY the selected `.enc` files.
+        let manifest_bytes = decrypt_and_read_manifest_only(
+            container_path,
+            &dek_key,
+            FOLDER_MANIFEST_FILENAME,
+            ctx.cancel.as_deref(),
+        )?;
+        let manifest: FolderManifest = serde_json::from_slice(&manifest_bytes)?;
+        let mut wanted: HashSet<String> = HashSet::with_capacity(selected.len() + 1);
+        wanted.insert(FOLDER_MANIFEST_FILENAME.to_string());
+        for entry in &manifest.entries {
+            if selected.contains(entry.rel_path.as_str()) {
+                wanted.insert(entry.enc_filename.clone());
+            }
+        }
+        let unpacked = decrypt_and_unpack_tar_flat_filtered(
+            container_path,
+            &inner_unpacked_dir,
+            &dek_key,
+            true,
+            Some(&wanted),
+            ctx.cancel.as_deref(),
+        )?;
+        (manifest, unpacked)
+    } else {
+        let mut unpacked = decrypt_and_unpack_tar_flat(
+            container_path,
+            &inner_unpacked_dir,
+            &dek_key,
+            true,
+            ctx.cancel.as_deref(),
+        )?;
+        let manifest_bytes = if let Some(bytes) = unpacked.remove(FOLDER_MANIFEST_FILENAME) {
+            bytes
+        } else {
+            let manifest_path = inner_unpacked_dir.join(FOLDER_MANIFEST_FILENAME);
+            fs::read(&manifest_path).map_err(|e| {
+                FfenError::InvalidFormat(format!(
+                    "Missing or unreadable {FOLDER_MANIFEST_FILENAME}: {e}"
+                ))
+            })?
+        };
+        let manifest: FolderManifest = serde_json::from_slice(&manifest_bytes)?;
+        (manifest, unpacked)
+    };
+
+    // Reclaim outer_unpacked space immediately once the inner container has been unpacked.
+    let outer_unpacked = ctx.temp_root.join("outer_unpacked");
+    if outer_unpacked.exists() {
+        let _ = fs::remove_dir_all(&outer_unpacked);
+    }
 
     check_cancelled(ctx.cancel)?;
-
-    let manifest_bytes = if let Some(bytes) = unpacked_inmem.remove(FOLDER_MANIFEST_FILENAME) {
-        bytes
-    } else {
-        let manifest_path = inner_unpacked_dir.join(FOLDER_MANIFEST_FILENAME);
-        fs::read(&manifest_path).map_err(|e| {
-            FfenError::InvalidFormat(format!(
-                "Missing or unreadable {FOLDER_MANIFEST_FILENAME}: {e}"
-            ))
-        })?
-    };
-    let manifest: FolderManifest = serde_json::from_slice(&manifest_bytes)?;
 
     if manifest.version != MANIFEST_VERSION {
         return Err(FfenError::InvalidFormat(format!(
@@ -558,6 +590,9 @@ fn decrypt_folder_container(
             .ok_or_else(|| FfenError::Other("Total plaintext byte count overflow".to_string()))?;
     }
 
+    // Reclaim inner_unpacked space before fsync & publication.
+    let _ = fs::remove_dir_all(&inner_unpacked_dir);
+
     // Check cancellation one final time before committing to output_dir.
     check_cancelled(ctx.cancel)?;
 
@@ -574,6 +609,7 @@ fn decrypt_folder_container(
     }
     // All staged plaintext must be durable before a single no-replace publication.
     for task in &tasks {
+        check_cancelled(ctx.cancel)?;
         OpenOptions::new()
             .read(true)
             .write(true)

@@ -2,22 +2,27 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, Frame, Layout, RichText, Stroke, TextEdit};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::ui::fonts::ThemePalette;
 use crate::ui::i18n::{tr, Language};
 
 /// Minimum recommended password length for initial setup and recovery reset.
-const MIN_PASSWORD_LEN: usize = 8;
+pub(crate) const MIN_PASSWORD_LEN: usize = 8;
 
 /// Duration before a copied recovery key is automatically cleared from the OS clipboard.
 const RECOVERY_CLIPBOARD_TTL: Duration = Duration::from_secs(30);
 
 /// Monotonic generation counter so repeated copies reset the 30-second clipboard clear timer.
 static CLIPBOARD_CLEAR_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Tracks the last copied recovery key so lock/exit can clear it from the clipboard immediately.
+static LAST_COPIED_RECOVERY_KEY: Mutex<Option<Zeroizing<String>>> = Mutex::new(None);
 
 /// Actions emitted by the authentication UI back to `FfenApp`.
 pub enum AuthAction {
@@ -131,11 +136,16 @@ impl AuthState {
         self.validation_error = None;
     }
 
-    /// Resets transient form state when transitioning to locked state.
+    /// Resets transient form state when transitioning to locked state, zeroizing secrets,
+    /// closing the recovery key modal so it never leaks over the lock screen, and clearing
+    /// any copied recovery key from the clipboard.
     pub fn on_locked(&mut self) {
         self.clear_secret_inputs();
+        self.clear_modal_recovery_key();
+        self.show_password = false;
         self.recovery_mode = false;
         self.validation_error = None;
+        clear_recovery_clipboard_now();
     }
 
     /// Renders the locked / first-run authentication screen centered in the window.
@@ -198,13 +208,14 @@ impl AuthState {
 
                 ui.add_space(24.0);
 
+                let pal = ThemePalette::for_ctx(ctx);
                 Frame::new()
-                    .fill(Color32::from_rgb(22, 27, 37))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(46, 56, 74)))
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.card_stroke))
                     .corner_radius(egui::CornerRadius::same(12))
                     .inner_margin(egui::Margin::same(24))
                     .show(ui, |ui| {
-                        ui.set_width(440.0);
+                        ui.set_width(ui.available_width().min(440.0));
 
                         if !keystore_exists {
                             action = self.render_setup_form(ui, busy, lang);
@@ -630,6 +641,7 @@ impl AuthState {
                 ))
                 .desired_width(f32::INFINITY),
         );
+        render_password_strength_bar(ui, &self.password_input, lang);
 
         ui.add_space(8.0);
         ui.label(tr(
@@ -760,11 +772,29 @@ impl AuthState {
 
     /// Renders the mandatory one-time Recovery Key backup modal when open.
     pub fn show_recovery_key_modal(&mut self, ctx: &egui::Context, lang: Language) {
-        let Some(recovery_key) = self.modal_recovery_key.clone() else {
+        let Some(recovery_key) = self
+            .modal_recovery_key
+            .as_ref()
+            .map(|k| Zeroizing::new(k.clone()))
+        else {
             return;
         };
 
+        let pal = ThemePalette::for_ctx(ctx);
+        // Dimmed backdrop blocks clicks to underlying UI while the recovery key modal is open.
+        egui::Area::new(egui::Id::new("recovery_key_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(egui::pos2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let rect = ctx.screen_rect();
+                let resp = ui.allocate_rect(rect, egui::Sense::click());
+                let _ = resp;
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            });
+
         let mut should_close = false;
+        let max_w = (ctx.screen_rect().width() - 32.0).clamp(320.0, 560.0);
 
         egui::Window::new(tr(
             lang,
@@ -773,14 +803,16 @@ impl AuthState {
             "リカバリーキーのバックアップ必須",
         ))
         .id(egui::Id::new("recovery_key_backup_modal"))
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .fixed_size(egui::vec2(560.0, 290.0))
+        .min_width(max_w)
+        .max_width(max_w)
         .show(ctx, |ui| {
             Frame::new()
-                .fill(Color32::from_rgb(66, 44, 16))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
+                .fill(pal.warn_bg)
+                .stroke(Stroke::new(1.0_f32, pal.warning))
                 .corner_radius(egui::CornerRadius::same(6))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
@@ -793,33 +825,34 @@ impl AuthState {
                             "注意: このリカバリーキーは一度だけ表示されます。マスターパスワードを忘れた場合にキーストアを復旧できる唯一の手段ですので、安全な場所に保管してください。",
                         ))
                         .size(12.5)
-                        .color(Color32::from_rgb(254, 243, 199)),
+                        .color(pal.warn_fg),
                     );
                 });
 
             ui.add_space(12.0);
 
             Frame::new()
-                .fill(Color32::from_rgb(12, 15, 21))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 212, 191)))
+                .fill(pal.inset_bg)
+                .stroke(Stroke::new(1.0_f32, pal.accent))
                 .corner_radius(egui::CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let mut display_key = recovery_key.clone();
                     ui.add(
-                        TextEdit::multiline(&mut display_key)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .interactive(true),
+                        egui::Label::new(
+                            RichText::new(recovery_key.as_str())
+                                .monospace()
+                                .strong()
+                                .size(14.0)
+                                .color(pal.text_primary),
+                        )
+                        .wrap(),
                     );
-                    display_key.zeroize();
                 });
 
             ui.add_space(10.0);
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add(
                         egui::Button::new(
@@ -830,9 +863,9 @@ impl AuthState {
                                 "クリップボードにコピー",
                             ))
                             .strong()
-                            .color(Color32::from_rgb(10, 20, 24)),
+                            .color(pal.accent_fg),
                         )
-                        .fill(Color32::from_rgb(45, 212, 191)),
+                        .fill(pal.accent),
                     )
                     .clicked()
                 {
@@ -874,8 +907,10 @@ impl AuthState {
                         .add_filter("HTML", &["html"])
                         .save_file()
                     {
-                        let html = format_printable_recovery_sheet(&recovery_key, lang);
-                        match std::fs::write(&dest, html.as_bytes()) {
+                        let mut html = format_printable_recovery_sheet(&recovery_key, lang);
+                        let write_res = std::fs::write(&dest, html.as_bytes());
+                        html.zeroize();
+                        match write_res {
                             Ok(()) => {
                                 self.modal_clipboard_status = Some((
                                     true,
@@ -908,50 +943,49 @@ impl AuthState {
                         }
                     }
                 }
-
-                if let Some(copied_at) = self.modal_clipboard_copied_at {
-                    let elapsed = copied_at.elapsed();
-                    if elapsed < RECOVERY_CLIPBOARD_TTL {
-                        let rem = (RECOVERY_CLIPBOARD_TTL - elapsed).as_secs().max(1);
-                        ctx.request_repaint_after(Duration::from_secs(1));
-                        let msg = match lang {
-                            Language::Korean => {
-                                format!("복구 키가 클립보드에 복사되었습니다. ({rem}초 후 자동 삭제)")
-                            }
-                            Language::English => {
-                                format!("Recovery Key copied to clipboard. (auto-clears in {rem}s)")
-                            }
-                            Language::Japanese => {
-                                format!("リカバリーキーをクリップボードにコピーしました。({rem}秒後に自動消去)")
-                            }
-                        };
-                        ui.label(
-                            RichText::new(msg)
-                                .size(12.5)
-                                .color(Color32::from_rgb(52, 211, 153)),
-                        );
-                    } else {
-                        let msg = tr(
-                            lang,
-                            "보안을 위해 클립보드에서 복구 키가 자동 삭제되었습니다.",
-                            "Recovery Key was automatically cleared from the clipboard.",
-                            "セキュリティのためクリップボードからリカバリーキーを自動消去しました。",
-                        );
-                        ui.label(
-                            RichText::new(msg)
-                                .size(12.5)
-                                .color(Color32::from_rgb(148, 163, 184)),
-                        );
-                    }
-                } else if let Some((ok, msg)) = &self.modal_clipboard_status {
-                    let color = if *ok {
-                        Color32::from_rgb(52, 211, 153)
-                    } else {
-                        Color32::from_rgb(248, 113, 113)
-                    };
-                    ui.label(RichText::new(msg).size(12.5).color(color));
-                }
             });
+
+            if let Some(copied_at) = self.modal_clipboard_copied_at {
+                ui.add_space(4.0);
+                let elapsed = copied_at.elapsed();
+                if elapsed < RECOVERY_CLIPBOARD_TTL {
+                    let rem = (RECOVERY_CLIPBOARD_TTL - elapsed).as_secs().max(1);
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                    let msg = match lang {
+                        Language::Korean => {
+                            format!("✓ 복구 키가 클립보드에 복사되었습니다. ({rem}초 후 자동 삭제)")
+                        }
+                        Language::English => {
+                            format!("✓ Recovery Key copied to clipboard. (auto-clears in {rem}s)")
+                        }
+                        Language::Japanese => {
+                            format!("✓ リカバリーキーをクリップボードにコピーしました。({rem}秒後に自動消去)")
+                        }
+                    };
+                    ui.label(RichText::new(msg).size(12.0).color(pal.success));
+                } else {
+                    let msg = tr(
+                        lang,
+                        "보안을 위해 클립보드에서 복구 키가 자동 삭제되었습니다.",
+                        "Recovery Key was automatically cleared from the clipboard.",
+                        "セキュリティのためクリップボードからリカバリーキーを自動消去しました。",
+                    );
+                    ui.label(RichText::new(msg).size(12.0).color(pal.text_muted));
+                }
+            }
+            if let Some((ok, msg)) = &self.modal_clipboard_status {
+                ui.add_space(4.0);
+                let (prefix, color) = if *ok {
+                    ("✓ ", pal.success)
+                } else {
+                    ("✕ ", pal.danger)
+                };
+                ui.label(
+                    RichText::new(format!("{prefix}{msg}"))
+                        .size(12.0)
+                        .color(color),
+                );
+            }
 
             ui.add_space(12.0);
             ui.separator();
@@ -1017,6 +1051,9 @@ fn copy_recovery_key_with_auto_clear(
         .fetch_add(1, Ordering::SeqCst)
         .wrapping_add(1);
     let expected = Zeroizing::new(recovery_key.to_owned());
+    if let Ok(mut slot) = LAST_COPIED_RECOVERY_KEY.lock() {
+        *slot = Some(Zeroizing::new(recovery_key.to_owned()));
+    }
 
     let _ = thread::Builder::new()
         .name("ffen-clip-clear".to_string())
@@ -1026,16 +1063,40 @@ fn copy_recovery_key_with_auto_clear(
                 return;
             }
             if let Ok(mut cb) = arboard::Clipboard::new() {
-                if let Ok(current) = cb.get_text() {
+                if let Ok(mut current) = cb.get_text() {
                     if current == *expected {
                         let _ = cb.clear();
                     }
+                    current.zeroize();
                 }
+            }
+            if let Ok(mut slot) = LAST_COPIED_RECOVERY_KEY.lock() {
+                *slot = None;
             }
             drop(expected);
         });
 
     Ok(())
+}
+
+/// Immediately clears the OS clipboard if it still contains the last copied recovery key.
+/// Called on keystore lock and application exit.
+pub fn clear_recovery_clipboard_now() {
+    let expected = LAST_COPIED_RECOVERY_KEY
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    let Some(expected) = expected else {
+        return;
+    };
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        if let Ok(mut current) = cb.get_text() {
+            if current == *expected {
+                let _ = cb.clear();
+            }
+            current.zeroize();
+        }
+    }
 }
 
 /// Qualitative password strength tier for visual feedback during setup and password changes.
@@ -1191,15 +1252,21 @@ pub fn format_printable_recovery_sheet(recovery_key: &str, lang: Language) -> St
             _ => c.to_string(),
         })
         .collect();
+    let html_lang = match lang {
+        Language::Korean => "ko",
+        Language::English => "en",
+        Language::Japanese => "ja",
+    };
+    let generated_label = tr(lang, "생성 시각", "Generated", "作成日時");
     let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
 
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>{title}</title>\n\
+        "<!DOCTYPE html>\n<html lang=\"{html_lang}\">\n<head>\n<meta charset=\"utf-8\">\n<title>{title}</title>\n\
          <style>body{{font-family:sans-serif;max-width:720px;margin:40px auto;padding:24px;color:#111;}}\
          .box{{border:2px solid #0f766e;border-radius:8px;padding:20px;background:#f8fafc;}}\
          .key{{font-family:monospace;font-size:20px;letter-spacing:1px;word-break:break-all;padding:14px;background:#fff;border:1px dashed #64748b;margin:16px 0;}}\
          .warn{{color:#b91c1c;font-weight:bold;}}</style>\n</head>\n<body>\n\
-         <div class=\"box\">\n<h1>{title}</h1>\n<p>Generated: {timestamp}</p>\n\
+         <div class=\"box\">\n<h1>{title}</h1>\n<p>{generated_label}: {timestamp}</p>\n\
          <div class=\"key\">{escaped_key}</div>\n<p class=\"warn\">{warning}</p>\n</div>\n</body>\n</html>\n"
     )
 }
@@ -1267,10 +1334,7 @@ mod tests {
         assert!(state.recovery_key_input.is_empty());
         assert!(!state.recovery_mode);
         assert!(state.validation_error.is_none());
-        // Recovery modal stays open until explicitly acknowledged/cleared.
-        assert!(state.is_recovery_modal_open());
-
-        state.clear_modal_recovery_key();
+        // Recovery modal MUST be closed & zeroized on lock so it never leaks over the lock screen.
         assert!(!state.is_recovery_modal_open());
         assert!(!state.modal_confirmed);
     }

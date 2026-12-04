@@ -573,10 +573,12 @@ impl FfenApp {
             return;
         }
         let lang = self.language;
+        let pal = ThemePalette::for_ctx(ctx);
 
         render_modal_backdrop(ctx, "vault_preview_modal_backdrop");
 
-        let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut close_modal = esc_pressed;
         let mut decrypt_selected_req: Option<(PathBuf, Vec<String>)> = None;
         let mut decrypt_all_req: Option<PathBuf> = None;
         let busy = self.busy;
@@ -651,8 +653,20 @@ impl FfenApp {
 
                     ui.add_space(8.0);
 
+                    let query = preview.search.trim().to_lowercase();
+                    let matching_indices: Vec<usize> = preview
+                        .inspection
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| {
+                            query.is_empty() || e.rel_path.to_lowercase().contains(&query)
+                        })
+                        .map(|(idx, _)| idx)
+                        .collect();
+
                     ui.horizontal(|ui| {
-                        ui.add(
+                        let search_resp = ui.add(
                             TextEdit::singleline(&mut preview.search)
                                 .hint_text(tr(
                                     lang,
@@ -662,46 +676,51 @@ impl FfenApp {
                                 ))
                                 .desired_width(260.0),
                         );
+                        if search_resp.has_focus() && esc_pressed {
+                            close_modal = false;
+                        }
                         if ui
                             .small_button(tr(lang, "전체 선택", "Select All", "すべて選択"))
                             .clicked()
                         {
-                            preview.selected = preview
-                                .inspection
-                                .entries
-                                .iter()
-                                .map(|e| e.rel_path.clone())
-                                .collect();
+                            for &idx in &matching_indices {
+                                preview
+                                    .selected
+                                    .insert(preview.inspection.entries[idx].rel_path.clone());
+                            }
                         }
                         if ui
                             .small_button(tr(lang, "선택 해제", "Clear", "選択解除"))
                             .clicked()
                         {
-                            preview.selected.clear();
+                            for &idx in &matching_indices {
+                                preview
+                                    .selected
+                                    .remove(&preview.inspection.entries[idx].rel_path);
+                            }
                         }
                     });
 
                     ui.add_space(6.0);
 
-                    let query = preview.search.trim().to_lowercase();
                     Frame::new()
-                        .fill(Color32::from_rgb(14, 18, 26))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 66)))
+                        .fill(pal.inset_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.card_stroke))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            let row_h = ui.text_style_height(&egui::TextStyle::Body).max(20.0);
                             ScrollArea::vertical()
                                 .id_salt("vault_preview_entries_scroll")
                                 .max_height(260.0)
                                 .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    for entry in &preview.inspection.entries {
-                                        if !query.is_empty()
-                                            && !entry.rel_path.to_lowercase().contains(&query)
-                                        {
+                                .show_rows(ui, row_h, matching_indices.len(), |ui, row_range| {
+                                    for vis_idx in row_range {
+                                        let Some(&idx) = matching_indices.get(vis_idx) else {
                                             continue;
-                                        }
+                                        };
+                                        let entry = &preview.inspection.entries[idx];
                                         let mut checked =
                                             preview.selected.contains(&entry.rel_path);
                                         ui.horizontal(|ui| {
@@ -717,7 +736,7 @@ impl FfenApp {
                                                     RichText::new(&entry.rel_path)
                                                         .monospace()
                                                         .size(12.0)
-                                                        .color(Color32::from_rgb(226, 232, 240)),
+                                                        .color(pal.text_primary),
                                                 )
                                                 .truncate(),
                                             )
@@ -731,7 +750,7 @@ impl FfenApp {
                                                         ))
                                                         .monospace()
                                                         .size(11.0)
-                                                        .color(Color32::from_rgb(148, 163, 184)),
+                                                        .color(pal.text_muted),
                                                     );
                                                 },
                                             );
