@@ -357,13 +357,26 @@ fn standalone_plaintext_does_not_inherit_public_parent_acl() {
 
 #[cfg(unix)]
 #[test]
-fn unicode_and_case_collisions_are_rejected_before_cleanup() {
+fn case_collisions_are_rejected_before_cleanup_on_case_sensitive_filesystems() {
     let s = Scratch::new();
     let mut ks = s.keys();
     let src = s.0.join("source");
     fs::create_dir(&src).unwrap();
     fs::write(src.join("A.txt"), b"one").unwrap();
-    fs::write(src.join("a.txt"), b"two").unwrap();
+    // Default macOS volumes cannot represent this input. Use create_new so
+    // fixture setup never silently overwrites A.txt through a case alias.
+    match fs::File::create_new(src.join("a.txt")) {
+        Ok(mut file) => {
+            use std::io::Write;
+            file.write_all(b"two").unwrap();
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            assert_eq!(fs::read(src.join("A.txt")).unwrap(), b"one");
+            eprintln!("Case-insensitive filesystem cannot represent colliding source names; archive collision tests still run.");
+            return;
+        }
+        Err(e) => panic!("create case collision fixture: {e}"),
+    }
     assert!(pipeline::encrypt_path(
         &src,
         &s.0.join("vaults"),
