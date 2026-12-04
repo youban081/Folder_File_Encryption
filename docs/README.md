@@ -37,3 +37,7 @@ cargo test --locked --all-targets
 cargo test --locked --no-default-features --all-targets
 cargo test --locked --lib bench_encrypt_2000_small_files -- --ignored --nocapture
 ```
+
+## 원격 CI 후속 수정
+
+첫 원격 실행에서 Unix 키 저장소 잠금 충돌과 자동 백업 검사가 실패했습니다. 잠금 가드가 파일을 닫기 전에 OS 잠금을 명시적으로 해제하도록 수정하고, 복제 핸들이 남아 있어도 해제되는지 확인하는 회귀 검사를 추가했습니다. 기존 117/94개 수치는 당시 기록이며 새 검사 1개가 추가되었습니다.

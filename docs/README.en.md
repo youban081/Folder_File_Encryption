@@ -37,3 +37,7 @@ cargo test --locked --all-targets
 cargo test --locked --no-default-features --all-targets
 cargo test --locked --lib bench_encrypt_2000_small_files -- --ignored --nocapture
 ```
+
+## Remote CI follow-up
+
+The first remote run exposed Unix catalog lock conflicts and a failing automatic-backup check. The lock guard now explicitly unlocks before closing its file. A regression test retains a duplicate handle while checking release and reacquisition. The earlier 117/94 counts are historical; one test has been added.

@@ -37,3 +37,7 @@ cargo test --locked --all-targets
 cargo test --locked --no-default-features --all-targets
 cargo test --locked --lib bench_encrypt_2000_small_files -- --ignored --nocapture
 ```
+
+## リモートCIでの追加修正
+
+初回のリモート実行でUnixのカタログロック競合と自動バックアップ検査の失敗を確認しました。ファイルを閉じる前にガードがOSロックを明示的に解除するよう修正し、複製ハンドルが残っていても解除・再取得できる回帰テストを追加しました。以前の117/94件は当時の記録で、検査を1件追加しています。

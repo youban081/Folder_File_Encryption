@@ -1478,7 +1478,18 @@ fn parse_envelope(bytes: &[u8]) -> Result<KeystoreEnvelope> {
 
 /// Sidecar locks survive atomic replacement of the DB inode. The OS releases them on crash;
 /// the sidecar itself is deliberately never unlinked (unlinking creates a lock race).
-fn lock_destination(path: &Path) -> Result<fs::File> {
+struct DestinationLock(fs::File);
+
+impl Drop for DestinationLock {
+    fn drop(&mut self) {
+        // Explicitly release the shared OS lock before closing our descriptor.
+        // A concurrent Unix process spawn can temporarily inherit a descriptor;
+        // close alone would leave the lock held until that copy is closed too.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_destination(path: &Path) -> Result<DestinationLock> {
     crate::secure_fs::reject_links(path)?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
@@ -1502,7 +1513,7 @@ fn lock_destination(path: &Path) -> Result<fs::File> {
     let file = opts.open(lock_path)?;
     file.try_lock()
         .map_err(|e| FfenError::Keystore(format!("Keystore is in use: {e}")))?;
-    Ok(file)
+    Ok(DestinationLock(file))
 }
 
 fn same_file_path(a: &Path, b: &Path) -> Result<bool> {
@@ -1701,6 +1712,21 @@ mod tests {
             .unwrap();
         assert!(status.success());
         drop(lock);
+        assert!(lock_destination(&path).is_ok());
+    }
+
+    #[test]
+    fn destination_lock_releases_even_with_a_duplicated_handle() {
+        let tmp = TempDirGuard::new("duplicated_lock");
+        let path = tmp.db_path();
+        let lock = lock_destination(&path).unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(lock_destination(&path).is_err());
+        drop(lock);
+        let next = lock_destination(&path).expect("guard must explicitly release its lock");
+        drop(inherited);
+        assert!(lock_destination(&path).is_err());
+        drop(next);
         assert!(lock_destination(&path).is_ok());
     }
 
