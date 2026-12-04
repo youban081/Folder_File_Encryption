@@ -63,23 +63,35 @@ folder_file_encryption/
 ├── .github/workflows/ci.yml  # Windows / Linux ビルド・テスト CI
 ├── Cargo.toml                # パッケージ情報・依存関係
 ├── Cargo.lock                # 依存関係ロックファイル
+├── SECURITY.md               # セキュリティポリシー、脅威モデルおよび制限事項
 ├── README.md                 # 韓国語ドキュメント
 ├── README.en.md              # 英語ドキュメント
 ├── README.ja.md              # 日本語ドキュメント
+├── docs/
+│   └── FORMAT.md             # .ffen バイナリおよび Keystore フォーマット仕様 (v1)
+├── tests/
+│   └── fuzz_parsers.rs       # ヘッダー・AEAD ストリーム・Keystore・ボールトパーサーファズテスト
 └── src/
     ├── main.rs               # エントリポイント（eframe/egui 起動）
     ├── lib.rs                # ライブラリモジュール公開
     ├── crypto.rs             # AES-256-GCM, XChaCha20-Poly1305, Argon2id, SHA-256 実装
     ├── keystore.rs           # エンベロープ KMS, keystore.ffen.db, リカバリーキー再発行, zeroize
     ├── pipeline.rs           # 2重/3重暗号化・復号, プレビュー, 部分復号, 完全消去
+    ├── secure_fs.rs          # 所有者専用ステージング、リンク/リパース拒否、アトミック公開
     ├── worker.rs             # バックグラウンドワーカー, 監視フォルダ, 自動バックアップ, キャンセル
     ├── config.rs             # 永続設定（config.json）および言語・削除ポリシー定義
     ├── error.rs              # 統合エラー型（FfenError）
     └── ui/
         ├── mod.rs            # UI モジュール構成
-        ├── app.rs            # メイン GUI, D&D, ボールト一覧/モーダル, 設定/言語タブ
+        ├── app/
+        │   ├── mod.rs        # FfenApp 状態、ヘッダー/タブ/ログ、eframe::App および共通ヘルパー
+        │   ├── events.rs     # ワーカー/トレイイベント処理、アイドル自動ロック、D&D 処理
+        │   ├── workspace.rs  # メインワークスペース、ドロップ領域、暗号化操作、監視フォルダパネル
+        │   ├── vault_list.rs # ボールト一覧、リアルタイム検索、復号/プレビュー/再指定/削除
+        │   ├── settings.rs   # 設定 / セキュリティタブおよび言語タブ
+        │   └── modals.rs     # 2段階元ファイル削除、ボールト削除、プレビュー/部分復号モーダル
         ├── auth.rs           # 初期設定・ロック解除・リカバリーキー再設定画面
-        ├── fonts.rs          # 言語別 Windows CJK システムフォントローダー
+        ├── fonts.rs          # クロスプラットフォーム（Windows/Linux/macOS）言語別 CJK フォントローダー
         ├── i18n.rs           # 韓国語／英語／日本語の多言語ヘルパーおよびタイトル
         ├── manual.rs         # 内蔵多言語「使い方ガイド」タブ
         └── tray.rs           # システムトレイアイコン・メニュー連携
@@ -92,8 +104,8 @@ folder_file_encryption/
 ### 動作環境
 
 - **OS**: Windows 10 / 11（主要対象環境。Linux ビルド・テストも CI で検証）
-- **Rust ツールチェイン**: Rust `edition 2021` 対応の安定版（`rustup`, `cargo`）
-- **CJK フォント**: Windows 標準の日本語フォント（`meiryo.ttc`, `YuGothM.ttc`, `YuGothR.ttc` 等）および韓国語フォント（`malgun.ttf` 等）を自動読み込みし、選択言語に合わせてベースラインが揃うよう優先順位を動的に切り替えます。
+- **Rust ツールチェイン**: Rust 1.89 以降（`edition 2021`、`rustup`, `cargo`）
+- **CJK フォント**: Windows（`meiryo.ttc`, `YuGothM.ttc`, `malgun.ttf` 等）および Linux（`NotoSansJP`/`NotoSansKR`/`NotoSansCJK`, `ipagp.ttf`, `TakaoPGothic.ttf`, `NanumGothic` および `~/.local/share/fonts`）のシステムフォントを自動読み込みし、選択言語に合わせてベースラインが揃うよう優先順位を動的に切り替えます。
 
 ### コマンド
 

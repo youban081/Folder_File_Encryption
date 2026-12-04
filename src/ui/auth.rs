@@ -985,3 +985,126 @@ fn copy_recovery_key_with_auto_clear(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_action_debug_redacts_secrets() {
+        let init = format!(
+            "{:?}",
+            AuthAction::Initialize {
+                master_password: "super-secret-password".to_string(),
+            }
+        );
+        assert!(!init.contains("super-secret-password"));
+        assert!(init.contains("[REDACTED]"));
+
+        let unlock = format!(
+            "{:?}",
+            AuthAction::Unlock {
+                master_password: "unlock-secret-123".to_string(),
+            }
+        );
+        assert!(!unlock.contains("unlock-secret-123"));
+        assert!(unlock.contains("[REDACTED]"));
+
+        let recover = format!(
+            "{:?}",
+            AuthAction::Recover {
+                recovery_key: "AAAA-BBBB-CCCC-DDDD".to_string(),
+                new_master_password: "new-secret-password".to_string(),
+            }
+        );
+        assert!(!recover.contains("AAAA-BBBB-CCCC-DDDD"));
+        assert!(!recover.contains("new-secret-password"));
+        assert!(recover.contains("[REDACTED]"));
+
+        let import = format!(
+            "{:?}",
+            AuthAction::ImportBackup {
+                src_path: PathBuf::from("/tmp/backup.ffen.db"),
+            }
+        );
+        assert!(import.contains("backup.ffen.db"));
+    }
+
+    #[test]
+    fn auth_state_lifecycle_clears_secrets_errors_and_modal() {
+        let mut state = AuthState::default();
+        state.password_input = "secret-pass".to_string();
+        state.confirm_input = "secret-pass".to_string();
+        state.recovery_key_input = "RK-1234-5678".to_string();
+        state.recovery_mode = true;
+        state.set_error("wrong password".to_string());
+        state.open_recovery_key_modal("RK-MODAL-VALUE".to_string());
+
+        assert!(state.is_recovery_modal_open());
+        assert_eq!(state.validation_error.as_deref(), Some("wrong password"));
+
+        state.on_locked();
+        assert!(state.password_input.is_empty());
+        assert!(state.confirm_input.is_empty());
+        assert!(state.recovery_key_input.is_empty());
+        assert!(!state.recovery_mode);
+        assert!(state.validation_error.is_none());
+        // Recovery modal stays open until explicitly acknowledged/cleared.
+        assert!(state.is_recovery_modal_open());
+
+        state.clear_modal_recovery_key();
+        assert!(!state.is_recovery_modal_open());
+        assert!(!state.modal_confirmed);
+    }
+
+    #[test]
+    fn show_auth_screen_renders_all_modes_and_languages_headlessly() {
+        let ctx = egui::Context::default();
+        let keystore_path = PathBuf::from("/tmp/ffen_test/keystore.ffen.db");
+
+        for mut lang in [Language::Korean, Language::English, Language::Japanese] {
+            for (keystore_exists, recovery_mode, busy) in [
+                (false, false, false),
+                (true, false, false),
+                (true, true, false),
+                (true, false, true),
+            ] {
+                let mut state = AuthState::default();
+                state.recovery_mode = recovery_mode;
+                state.set_error("sample error".to_string());
+
+                let mut action = None;
+                let mut lang_changed = false;
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    let (a, changed) = state.show_auth_screen(
+                        ctx,
+                        keystore_exists,
+                        &keystore_path,
+                        busy,
+                        "Working...",
+                        &mut lang,
+                    );
+                    action = a;
+                    lang_changed = changed;
+                });
+                assert!(action.is_none());
+                assert!(!lang_changed);
+            }
+        }
+    }
+
+    #[test]
+    fn show_recovery_key_modal_renders_headlessly_across_languages() {
+        let ctx = egui::Context::default();
+        for lang in [Language::Korean, Language::English, Language::Japanese] {
+            let mut state = AuthState::default();
+            state.open_recovery_key_modal(
+                "0123-4567-89AB-CDEF-0123-4567-89AB-CDEF-0123-4567-89AB-CDEF-0123-4567".to_string(),
+            );
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                state.show_recovery_key_modal(ctx, lang);
+            });
+            assert!(state.is_recovery_modal_open());
+        }
+    }
+}

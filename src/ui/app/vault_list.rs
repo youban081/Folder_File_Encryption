@@ -1,0 +1,311 @@
+//! Encrypted vault list rendering, search filtering, and per-vault actions.
+
+use super::*;
+
+impl FfenApp {
+    pub(super) fn render_vault_list(&mut self, ui: &mut egui::Ui) {
+        let lang = self.language;
+        section_card(ui, |ui| {
+            let mut search_changed = false;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} ({})",
+                        tr(lang, "볼트 목록", "Vaults", "ボルト一覧"),
+                        self.vault_cache.len()
+                    ))
+                    .size(14.5)
+                    .strong()
+                    .color(Color32::WHITE),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !self.busy,
+                            egui::Button::new(tr(lang, "새로고침", "Refresh", "更新")),
+                        )
+                        .clicked()
+                    {
+                        self.send_command(WorkerCommand::RefreshVaults);
+                    }
+
+                    if !self.vault_search.is_empty() && ui.small_button("✕").clicked() {
+                        self.vault_search.clear();
+                        search_changed = true;
+                    }
+
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut self.vault_search)
+                                .hint_text(tr(
+                                    lang,
+                                    "볼트 검색 (이름 또는 경로)...",
+                                    "Search vaults (name or path)...",
+                                    "ボルトを検索 (名前またはパス)...",
+                                ))
+                                .desired_width(240.0),
+                        )
+                        .changed()
+                    {
+                        search_changed = true;
+                    }
+                });
+            });
+
+            if search_changed {
+                self.rebuild_filtered_vaults();
+            }
+
+            ui.add_space(6.0);
+
+            if self.vault_cache.is_empty() {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "등록된 볼트가 없습니다. 파일이나 폴더를 드래그 앤 드롭하여 첫 번째 볼트를 생성하세요.",
+                        "No vaults registered yet. Drag and drop a file or folder to create your first vault.",
+                        "登録されたボルトがありません。ファイルまたはフォルダをドラッグ＆ドロップして最初のボルトを作成してください。",
+                    ))
+                    .size(12.5)
+                    .color(Color32::from_rgb(148, 163, 184)),
+                );
+                return;
+            }
+
+            if self.filtered_vault_indices.is_empty() {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "검색 조건과 일치하는 볼트가 없습니다.",
+                        "No vaults match your search query.",
+                        "検索条件に一致するボルトがありません。",
+                    ))
+                    .size(12.5)
+                    .color(Color32::from_rgb(148, 163, 184)),
+                );
+                return;
+            }
+
+            let mut decrypt_request: Option<PathBuf> = None;
+            let mut inspect_request: Option<PathBuf> = None;
+            let mut relink_request: Option<(Uuid, PathBuf)> = None;
+            let mut open_delete_modal: Option<PendingVaultDelete> = None;
+            let busy = self.busy;
+
+            let total_rows = self.filtered_vault_indices.len();
+            ScrollArea::vertical()
+                .id_salt("vault_list_scroll")
+                .auto_shrink([false, true])
+                .max_height(420.0)
+                .show_rows(ui, VAULT_ROW_HEIGHT, total_rows, |ui, row_range| {
+                    for row_idx in row_range {
+                        let Some(&cache_idx) = self.filtered_vault_indices.get(row_idx) else {
+                            continue;
+                        };
+                        let entry = &self.vault_cache[cache_idx];
+                        let vault = &entry.vault;
+                        let vault_id = vault.id;
+                        let (layer_label, badge_bg, badge_fg) = match vault.kind {
+                            KeyEntryKind::OuterWrapper => (
+                                tr(lang, "3중 폴더", "3-Layer Folder", "3層フォルダ"),
+                                Color32::from_rgb(49, 46, 129),
+                                Color32::from_rgb(165, 180, 252),
+                            ),
+                            KeyEntryKind::Folder => (
+                                tr(lang, "2중 파일", "2-Layer File", "2層ファイル"),
+                                Color32::from_rgb(19, 78, 74),
+                                Color32::from_rgb(94, 234, 212),
+                            ),
+                            KeyEntryKind::File => (
+                                tr(lang, "단일 파일", "Single File", "単一ファイル"),
+                                Color32::from_rgb(39, 46, 60),
+                                Color32::from_rgb(203, 213, 225),
+                            ),
+                        };
+
+                        Frame::new()
+                            .fill(Color32::from_rgb(17, 21, 30))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 62)))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&vault.original_name)
+                                                    .size(14.0)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            );
+                                            status_badge(ui, layer_label, badge_bg, badge_fg);
+                                            ui.label(
+                                                RichText::new(&vault.algorithm)
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(Color32::from_rgb(148, 163, 184)),
+                                            );
+                                        });
+
+                                        ui.label(
+                                            RichText::new(&entry.subtitle)
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(148, 163, 184)),
+                                        );
+
+                                        if let Some(path_str) = &vault.vault_path {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(path_str)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(Color32::from_rgb(100, 116, 139)),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(path_str);
+                                        }
+                                    });
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let has_path = entry.file_exists;
+
+                                        if ui
+                                            .add_enabled(
+                                                !busy,
+                                                egui::Button::new(
+                                                    RichText::new(tr(lang, "삭제", "Delete", "削除"))
+                                                        .color(Color32::from_rgb(248, 113, 113)),
+                                                ),
+                                            )
+                                            .on_hover_text(tr(
+                                                lang,
+                                                "Keystore 기록 삭제 또는 .ffen 파일까지 함께 삭제할지 선택합니다.",
+                                                "Choose to remove only the Keystore record or also delete the .ffen file.",
+                                                "Keystoreの記録のみ削除するか、.ffenファイルも一緒に削除するか選択します。",
+                                            ))
+                                            .clicked()
+                                        {
+                                            open_delete_modal = Some(PendingVaultDelete {
+                                                vault_id,
+                                                original_name: vault.original_name.clone(),
+                                                vault_path: vault.vault_path.as_deref().map(PathBuf::from),
+                                                file_exists: has_path,
+                                            });
+                                        }
+
+                                        // Relink vault path button when missing on disk
+                                        if !has_path
+                                            && ui
+                                                .add_enabled(
+                                                    !busy,
+                                                    egui::Button::new(
+                                                        RichText::new(tr(
+                                                            lang,
+                                                            "경로 재지정",
+                                                            "Relink",
+                                                            "パス再指定",
+                                                        ))
+                                                        .color(Color32::from_rgb(251, 191, 36)),
+                                                    ),
+                                                )
+                                                .on_hover_text(tr(
+                                                    lang,
+                                                    "이동된 .ffen 파일을 선택해 Keystore 경로를 다시 연결합니다.",
+                                                    "Select a moved .ffen file to relink its path in the Keystore.",
+                                                    "移動した .ffen ファイルを選択してKeystoreのパスを再関連付けします。",
+                                                ))
+                                                .clicked()
+                                        {
+                                            if let Some(new_path) = rfd::FileDialog::new()
+                                                .add_filter("ffen Vault", &["ffen", "evault"])
+                                                .pick_file()
+                                            {
+                                                relink_request = Some((vault_id, new_path));
+                                            }
+                                        }
+
+                                        if ui
+                                            .add_enabled(
+                                                !busy && has_path,
+                                                egui::Button::new(tr(
+                                                    lang,
+                                                    "미리보기",
+                                                    "Preview",
+                                                    "プレビュー",
+                                                )),
+                                            )
+                                            .on_hover_text(tr(
+                                                lang,
+                                                "볼트 내부 파일 목록을 확인하고 원하는 파일만 선택 복호화합니다.",
+                                                "Inspect files inside the vault and selectively decrypt specific files.",
+                                                "ボルト内のファイル一覧を確認し、必要なファイルのみを選択復号します。",
+                                            ))
+                                            .clicked()
+                                        {
+                                            if let Some(path_str) = &vault.vault_path {
+                                                inspect_request = Some(PathBuf::from(path_str));
+                                            }
+                                        }
+
+                                        let btn = ui
+                                            .add_enabled(
+                                                !busy && has_path,
+                                                egui::Button::new(
+                                                    RichText::new(tr(
+                                                        lang,
+                                                        "복호화",
+                                                        "Decrypt",
+                                                        "復号",
+                                                    ))
+                                                    .strong(),
+                                                ),
+                                            )
+                                            .on_disabled_hover_text(if !has_path {
+                                                tr(
+                                                    lang,
+                                                    "원래 경로에서 .ffen 파일을 찾을 수 없습니다.",
+                                                    "Could not find the .ffen file at its original path.",
+                                                    "元のパスで .ffen ファイルが見つかりません。",
+                                                )
+                                            } else {
+                                                tr(
+                                                    lang,
+                                                    "다른 작업이 진행 중입니다.",
+                                                    "Another operation is in progress.",
+                                                    "別の処理が進行中です。",
+                                                )
+                                            });
+
+                                        if btn.clicked() {
+                                            if let Some(path_str) = &vault.vault_path {
+                                                decrypt_request = Some(PathBuf::from(path_str));
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+
+                        ui.add_space(4.0);
+                    }
+                });
+
+            if let Some(vault_path) = decrypt_request {
+                self.send_command(WorkerCommand::DecryptVault {
+                    vault_path,
+                    output_dir: self.output_dir.clone(),
+                });
+            }
+            if let Some(vault_path) = inspect_request {
+                self.send_command(WorkerCommand::InspectVault { vault_path });
+            }
+            if let Some((vault_id, new_path)) = relink_request {
+                self.send_command(WorkerCommand::RelinkVault { vault_id, new_path });
+            }
+            if let Some(pending) = open_delete_modal {
+                self.pending_vault_delete = Some(pending);
+            }
+        });
+    }
+}

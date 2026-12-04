@@ -560,3 +560,28 @@ fn manual_badge(ui: &mut egui::Ui, text: &str, fill: Color32, text_color: Color3
             ui.label(RichText::new(text).size(11.0).strong().color(text_color));
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn render_manual_tab_renders_cleanly_for_all_languages() {
+        let ctx = egui::Context::default();
+        let keystore = PathBuf::from("/tmp/ffen/keystore.ffen.db");
+        let output = PathBuf::from("/tmp/ffen/vaults");
+
+        for lang in [Language::Korean, Language::English, Language::Japanese] {
+            let output_frame = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_manual_tab(ui, &keystore, &output, lang);
+                });
+            });
+            assert!(
+                !output_frame.shapes.is_empty(),
+                "manual tab should produce rendered shapes for {lang:?}"
+            );
+        }
+    }
+}

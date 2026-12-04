@@ -63,23 +63,35 @@ folder_file_encryption/
 ├── .github/workflows/ci.yml  # Windows & Linux build/test CI
 ├── Cargo.toml                # Package metadata and dependencies
 ├── Cargo.lock                # Dependency lockfile
+├── SECURITY.md               # Security policy, threat model, and limitations
 ├── README.md                 # Korean documentation
 ├── README.en.md              # English documentation
 ├── README.ja.md              # Japanese documentation
+├── docs/
+│   └── FORMAT.md             # .ffen binary stream & Keystore format specification (v1)
+├── tests/
+│   └── fuzz_parsers.rs       # Header, AEAD stream, Keystore, and vault parser fuzz tests
 └── src/
     ├── main.rs               # Application entry point (eframe/egui)
     ├── lib.rs                # Library module exports
     ├── crypto.rs             # AES-256-GCM, XChaCha20-Poly1305, Argon2id, SHA-256
     ├── keystore.rs           # Envelope KMS, keystore.ffen.db, recovery key rotation, zeroize
     ├── pipeline.rs           # 2/3-layer encrypt/decrypt, vault preview, partial decrypt, secure wipe
+    ├── secure_fs.rs          # Owner-only staging, link/reparse rejection, atomic publication
     ├── worker.rs             # Background worker thread, Watch Folder, auto-backup, cancellation
     ├── config.rs             # Persistent settings (config.json) and language/delete policy types
     ├── error.rs              # Unified error type (FfenError)
     └── ui/
         ├── mod.rs            # UI module wiring
-        ├── app.rs            # Main GUI, drag-and-drop, vault list/modals, Settings & Language tabs
+        ├── app/
+        │   ├── mod.rs        # FfenApp state, header/tabs/logs, eframe::App & shared UI helpers
+        │   ├── events.rs     # Worker/tray event polling, idle auto-lock, drag-and-drop
+        │   ├── workspace.rs  # Main workspace, drop zone, encryption controls, Watch Folder panel
+        │   ├── vault_list.rs # Vault list, real-time search, decrypt/preview/relink/delete actions
+        │   ├── settings.rs   # Settings / Security tab and Language tab
+        │   └── modals.rs     # 2-step original delete, vault delete, and vault preview modals
         ├── auth.rs           # First-run setup, unlock, and recovery key reset screens
-        ├── fonts.rs          # Language-aware Windows CJK system font loader
+        ├── fonts.rs          # Cross-platform (Windows/Linux/macOS) language-aware CJK font loader
         ├── i18n.rs           # Korean / English / Japanese localization helpers & window title
         ├── manual.rs         # Built-in multi-language User Manual tab
         └── tray.rs           # System tray icon and menu integration
@@ -92,8 +104,8 @@ folder_file_encryption/
 ### Requirements
 
 - **OS**: Windows 10 / 11 (primary target; Linux build & test verified via CI)
-- **Rust Toolchain**: Stable Rust supporting `edition 2021` (`rustup`, `cargo`)
-- **CJK Fonts**: Automatically loads Windows Korean (`malgun.ttf`, etc.) and Japanese (`meiryo.ttc`, `YuGothM.ttc`, `YuGothR.ttc`, etc.) system fonts and adjusts font priority dynamically based on the active language.
+- **Rust Toolchain**: Rust 1.89 or newer (`edition 2021`, `rustup`, `cargo`)
+- **CJK Fonts**: Automatically loads Windows (`malgun.ttf`, `meiryo.ttc`, `YuGothM.ttc`, etc.) and Linux (`NotoSansKR`/`NotoSansJP`/`NotoSansCJK`, `NanumGothic`, `ipagp.ttf`, `TakaoPGothic.ttf`, plus `~/.local/share/fonts`) system fonts and adjusts font priority dynamically based on the active language.
 
 ### Commands
 

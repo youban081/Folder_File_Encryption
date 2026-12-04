@@ -63,23 +63,35 @@ folder_file_encryption/
 ├── .github/workflows/ci.yml  # Windows/Linux 빌드 및 테스트 CI
 ├── Cargo.toml                # 패키지 메타데이터 및 의존성
 ├── Cargo.lock                # 의존성 잠금 파일
+├── SECURITY.md               # 보안 정책, 위협 모델 및 한계
 ├── README.md                 # 한국어 문서
 ├── README.en.md              # English documentation
 ├── README.ja.md              # 日本語ドキュメント
+├── docs/
+│   └── FORMAT.md             # .ffen 바이너리 및 Keystore 포맷 명세 (v1)
+├── tests/
+│   └── fuzz_parsers.rs       # 헤더·AEAD 스트림·Keystore·볼트 파서 퍼즈 테스트
 └── src/
     ├── main.rs               # 애플리케이션 진입점 (eframe/egui 실행)
     ├── lib.rs                # 라이브러리 모듈 내보내기
     ├── crypto.rs             # AES-256-GCM, XChaCha20-Poly1305, Argon2id, SHA-256 구현
     ├── keystore.rs           # Envelope KMS, keystore.ffen.db 관리, 복구 키 재발급 및 zeroize
     ├── pipeline.rs           # 2중/3중 중첩 암호화·복호화, 미리보기, 부분 복호화, 보안 삭제
+    ├── secure_fs.rs          # 소유자 전용 스테이징, 링크/리파스 포인트 차단, 원자적 게시
     ├── worker.rs             # 백그라운드 작업자 스레드, Watch Folder 감시, 자동 백업, 작업 취소
     ├── config.rs             # 영구 환경 설정 (config.json) 및 다국어/삭제 정책 타입
     ├── error.rs              # 통합 오류 타입 (FfenError)
     └── ui/
         ├── mod.rs            # UI 모듈 구성
-        ├── app.rs            # 메인 GUI, 드래그 앤 드롭, 볼트 목록/모달, 설정/언어 탭
+        ├── app/
+        │   ├── mod.rs        # FfenApp 상태, 헤더/탭/로그, eframe::App 및 공통 UI 헬퍼
+        │   ├── events.rs     # 워커·트레이 이벤트 폴링, 유휴 자동 잠금, 드래그 앤 드롭
+        │   ├── workspace.rs  # 메인 워크스페이스, 드롭 존, 암호화 제어, Watch Folder 패널
+        │   ├── vault_list.rs # 볼트 목록, 실시간 검색, 복호화/미리보기/재연결/삭제 액션
+        │   ├── settings.rs   # 설정 / 보안 탭 및 언어 선택 탭
+        │   └── modals.rs     # 2단계 원본 삭제, 볼트 삭제, 볼트 미리보기/부분 복호화 모달
         ├── auth.rs           # 최초 설정, 잠금 해제, 복구 키 비밀번호 재설정 UI
-        ├── fonts.rs          # 언어별 Windows CJK 시스템 폰트 로더 (한글/일본어)
+        ├── fonts.rs          # 크로스 플랫폼(Windows/Linux/macOS) 언어별 CJK 시스템 폰트 로더
         ├── i18n.rs           # 한국어/영어/일본어 다국어 번역 헬퍼 및 창 타이틀
         ├── manual.rs         # 내장 다국어 '사용 설명서' 탭
         └── tray.rs           # 시스템 트레이 아이콘 및 메뉴 연동
@@ -92,8 +104,8 @@ folder_file_encryption/
 ### 요구 사항
 
 - **OS**: Windows 10 / 11 (기본 대상 환경, Linux 빌드/테스트 CI 지원)
-- **Rust 툴체인**: Rust `edition 2021` 지원 안정 버전 (`rustup`, `cargo`)
-- **CJK 폰트 참고**: Windows 기본 한글(`malgun.ttf` 등) 및 일본어(`meiryo.ttc`, `YuGothM.ttc`, `YuGothR.ttc` 등) 시스템 폰트를 자동으로 불러오며, 선택한 언어에 맞춰 기준선(baseline)이 어긋나지 않도록 폰트 우선순위를 동적으로 조정합니다.
+- **Rust 툴체인**: Rust 1.89 이상 (`edition 2021`, `rustup`, `cargo`)
+- **CJK 폰트 참고**: Windows(`malgun.ttf`, `meiryo.ttc`, `YuGothM.ttc` 등) 및 Linux(`NotoSansKR`/`NotoSansJP`/`NotoSansCJK`, `NanumGothic`, `ipagp.ttf`, `TakaoPGothic.ttf` 및 `~/.local/share/fonts`) 시스템 폰트를 자동으로 불러오며, 선택한 언어에 맞춰 기준선(baseline)이 어긋나지 않도록 폰트 우선순위를 동적으로 조정합니다.
 
 ### 빌드, 실행 및 테스트 명령어
 

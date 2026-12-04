@@ -27,3 +27,28 @@ pub const fn app_window_title(lang: Language) -> &'static str {
         "ffen — ファイル/フォルダ多重暗号化",
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tr_selects_string_for_each_language() {
+        assert_eq!(tr(Language::Korean, "한글", "EN", "日本語"), "한글");
+        assert_eq!(tr(Language::English, "한글", "EN", "日本語"), "EN");
+        assert_eq!(tr(Language::Japanese, "한글", "EN", "日本語"), "日本語");
+    }
+
+    #[test]
+    fn app_window_title_is_localized_and_distinct() {
+        let ko = app_window_title(Language::Korean);
+        let en = app_window_title(Language::English);
+        let ja = app_window_title(Language::Japanese);
+        assert!(ko.starts_with("ffen"));
+        assert!(en.starts_with("ffen"));
+        assert!(ja.starts_with("ffen"));
+        assert_ne!(ko, en);
+        assert_ne!(en, ja);
+        assert_ne!(ko, ja);
+    }
+}
