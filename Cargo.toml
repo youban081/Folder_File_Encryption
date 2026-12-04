@@ -39,7 +39,7 @@ crossbeam-channel = "0.5"
 # Cryptography / KMS / Packaging
 aes-gcm = { version = "0.10", features = ["zeroize"] }
 chacha20poly1305 = "0.10"
-argon2 = "0.5"
+argon2 = "0.6"
 rand = "0.8"
 zeroize = { version = "1.8", features = ["derive"] }
 walkdir = "2"
