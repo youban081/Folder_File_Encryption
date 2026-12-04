@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Release (${{ matrix.target_name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target_name: windows-x86_64
+            ext: ".exe"
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+            ext: ""
+          - os: macos-latest
+            target_name: macos-aarch64
+            ext: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev libayatana-appindicator3-dev libxdo-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libssl-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --locked --release --bins
+      - name: Optional Windows Authenticode signing
+        if: runner.os == 'Windows' && env.WINDOWS_SIGN_CERT_BASE64 != ''
+        env:
+          WINDOWS_SIGN_CERT_BASE64: ${{ secrets.WINDOWS_SIGN_CERT_BASE64 }}
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          $certPath = "$env:RUNNER_TEMP\codesign.pfx"
+          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_CERT_BASE64))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Select-Object -Last 1
+          foreach ($bin in @("target\release\ffen.exe", "target\release\ffen-cli.exe")) {
+            & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $certPath /p $env:WINDOWS_SIGN_CERT_PASSWORD $bin
+          }
+          Remove-Item $certPath -Force
+      - name: Package release archive
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/release/ffen${{ matrix.ext }}" dist/
+          cp "target/release/ffen-cli${{ matrix.ext }}" dist/
+          cp README.md LICENSE SECURITY.md CHANGELOG.md dist/
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            powershell -Command "Compress-Archive -Path dist/* -DestinationPath ffen-${{ github.ref_name }}-${{ matrix.target_name }}.zip"
+          else
+            tar -czf "ffen-${{ github.ref_name }}-${{ matrix.target_name }}.tar.gz" -C dist .
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target_name }}
+          path: |
+            ffen-*.zip
+            ffen-*.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: sha256sum ffen-* > SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

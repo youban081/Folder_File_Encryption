@@ -124,8 +124,9 @@ impl SystemTray {
     }
 }
 
-/// Generates a 32x32 RGBA padlock-on-shield icon procedurally in memory for single-binary portability.
-fn build_procedural_icon() -> Result<Icon, String> {
+/// Generates a 32x32 RGBA padlock-on-shield icon buffer procedurally in memory
+/// so both the OS window titlebar/taskbar and system tray share one consistent icon.
+pub fn build_app_icon_rgba() -> (Vec<u8>, u32, u32) {
     const SIZE: usize = 32;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
 
@@ -206,7 +207,12 @@ fn build_procedural_icon() -> Result<Icon, String> {
         }
     }
 
-    Icon::from_rgba(rgba, SIZE as u32, SIZE as u32)
+    (rgba, SIZE as u32, SIZE as u32)
+}
+
+fn build_procedural_icon() -> Result<Icon, String> {
+    let (rgba, width, height) = build_app_icon_rgba();
+    Icon::from_rgba(rgba, width, height)
         .map_err(|e| format!("Failed to construct procedural tray icon: {e}"))
 }
 

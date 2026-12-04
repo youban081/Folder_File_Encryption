@@ -216,11 +216,41 @@ impl WatchDeletePolicy {
     }
 }
 
+/// UI color theme preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub const ALL: [Self; 2] = [Self::Dark, Self::Light];
+
+    pub fn label_in(self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::Korean, Self::Dark) => "다크 테마",
+            (Language::Korean, Self::Light) => "라이트 테마",
+            (Language::English, Self::Dark) => "Dark theme",
+            (Language::English, Self::Light) => "Light theme",
+            (Language::Japanese, Self::Dark) => "ダークテーマ",
+            (Language::Japanese, Self::Light) => "ライトテーマ",
+        }
+    }
+}
+
+fn default_font_scale_pct() -> u16 {
+    100
+}
+
 /// Persistent user-configurable application settings.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppConfig {
     pub language: Language,
+    pub theme: ThemeMode,
+    #[serde(default = "default_font_scale_pct")]
+    pub font_scale_pct: u16,
     pub output_dir: Option<PathBuf>,
     pub watch_dir: Option<PathBuf>,
     pub delete_original: bool,
@@ -234,7 +264,32 @@ pub struct AppConfig {
     pub minimize_to_tray_on_close: bool,
 }
 
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            language: Language::default(),
+            theme: ThemeMode::default(),
+            font_scale_pct: default_font_scale_pct(),
+            output_dir: None,
+            watch_dir: None,
+            delete_original: false,
+            delete_policy: OriginalDeletePolicy::default(),
+            watch_delete_original: false,
+            watch_delete_policy: WatchDeletePolicy::default(),
+            watch_recursive: false,
+            watch_encrypt_existing: false,
+            auto_backup_dir: None,
+            auto_lock: AutoLockTimeout::default(),
+            minimize_to_tray_on_close: false,
+        }
+    }
+}
+
 impl AppConfig {
+    /// Returns the clamped font scale factor (`0.85..=1.40`) for UI rendering.
+    pub fn effective_font_scale(&self) -> f32 {
+        (self.font_scale_pct.clamp(85, 140) as f32) / 100.0
+    }
     /// Migrates legacy `delete_original: true` into `OriginalDeletePolicy::Permanent` when
     /// `delete_policy` is still at its default (`Ask`).
     pub fn effective_delete_policy(&self) -> OriginalDeletePolicy {
@@ -351,6 +406,8 @@ mod tests {
 
         let cfg = AppConfig {
             language: Language::Japanese,
+            theme: ThemeMode::Light,
+            font_scale_pct: 115,
             output_dir: Some(PathBuf::from("/tmp/output")),
             watch_dir: Some(PathBuf::from("/tmp/watch")),
             delete_original: true,

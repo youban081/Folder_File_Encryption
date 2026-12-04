@@ -353,7 +353,9 @@ impl AuthState {
                 .desired_width(f32::INFINITY),
         );
 
-        ui.add_space(8.0);
+        ui.add_space(4.0);
+        render_password_strength_bar(ui, &self.password_input, lang);
+        ui.add_space(6.0);
         ui.label(tr(
             lang,
             "마스터 비밀번호 확인",
@@ -857,6 +859,56 @@ impl AuthState {
                     }
                 }
 
+                ui.add_space(4.0);
+                if ui
+                    .button(tr(
+                        lang,
+                        "인쇄용 복구 시트 저장 (.html)",
+                        "Save Printable Recovery Sheet (.html)",
+                        "印刷用リカバリーシートを保存 (.html)",
+                    ))
+                    .clicked()
+                {
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name("ffen_recovery_sheet.html")
+                        .add_filter("HTML", &["html"])
+                        .save_file()
+                    {
+                        let html = format_printable_recovery_sheet(&recovery_key, lang);
+                        match std::fs::write(&dest, html.as_bytes()) {
+                            Ok(()) => {
+                                self.modal_clipboard_status = Some((
+                                    true,
+                                    format!(
+                                        "{}: {}",
+                                        tr(
+                                            lang,
+                                            "인쇄용 시트 저장 완료",
+                                            "Saved printable sheet",
+                                            "印刷用シートを保存しました",
+                                        ),
+                                        dest.display()
+                                    ),
+                                ));
+                            }
+                            Err(e) => {
+                                self.modal_clipboard_status = Some((
+                                    false,
+                                    format!(
+                                        "{}: {e}",
+                                        tr(
+                                            lang,
+                                            "저장 실패",
+                                            "Save failed",
+                                            "保存に失敗",
+                                        )
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+
                 if let Some(copied_at) = self.modal_clipboard_copied_at {
                     let elapsed = copied_at.elapsed();
                     if elapsed < RECOVERY_CLIPBOARD_TTL {
@@ -986,6 +1038,172 @@ fn copy_recovery_key_with_auto_clear(
     Ok(())
 }
 
+/// Qualitative password strength tier for visual feedback during setup and password changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PasswordStrength {
+    Weak,
+    Fair,
+    Good,
+    Strong,
+}
+
+impl PasswordStrength {
+    pub fn progress(self) -> f32 {
+        match self {
+            Self::Weak => 0.25,
+            Self::Fair => 0.50,
+            Self::Good => 0.75,
+            Self::Strong => 1.0,
+        }
+    }
+
+    pub fn color(self) -> Color32 {
+        match self {
+            Self::Weak => Color32::from_rgb(248, 113, 113),
+            Self::Fair => Color32::from_rgb(251, 191, 36),
+            Self::Good => Color32::from_rgb(56, 189, 248),
+            Self::Strong => Color32::from_rgb(52, 211, 153),
+        }
+    }
+
+    pub fn label_in(self, lang: Language) -> &'static str {
+        match self {
+            Self::Weak => tr(lang, "약함", "Weak", "弱い"),
+            Self::Fair => tr(lang, "보통", "Fair", "普通"),
+            Self::Good => tr(lang, "양호", "Good", "良好"),
+            Self::Strong => tr(lang, "강함", "Strong", "強力"),
+        }
+    }
+}
+
+/// Evaluates password strength based on length, character-class diversity, and unique characters.
+pub fn evaluate_password_strength(password: &str) -> PasswordStrength {
+    let char_count = password.chars().count();
+    if char_count < MIN_PASSWORD_LEN {
+        return PasswordStrength::Weak;
+    }
+
+    let mut has_lower = false;
+    let mut has_upper = false;
+    let mut has_digit = false;
+    let mut has_symbol = false;
+    let mut has_non_ascii = false;
+    let mut unique = std::collections::HashSet::new();
+
+    for ch in password.chars() {
+        unique.insert(ch);
+        if ch.is_ascii_lowercase() {
+            has_lower = true;
+        } else if ch.is_ascii_uppercase() {
+            has_upper = true;
+        } else if ch.is_ascii_digit() {
+            has_digit = true;
+        } else if ch.is_ascii_punctuation() || ch == ' ' {
+            has_symbol = true;
+        } else {
+            has_non_ascii = true;
+        }
+    }
+
+    let classes = [has_lower, has_upper, has_digit, has_symbol, has_non_ascii]
+        .into_iter()
+        .filter(|&b| b)
+        .count();
+
+    let mut score: i32 = 0;
+    if char_count >= 8 {
+        score += 1;
+    }
+    if char_count >= 12 {
+        score += 1;
+    }
+    if char_count >= 16 {
+        score += 1;
+    }
+    if classes >= 2 {
+        score += 1;
+    }
+    if classes >= 3 {
+        score += 1;
+    }
+    if classes >= 4 {
+        score += 1;
+    }
+    // Penalize low-entropy repetition (e.g. "aaaaaaaaaaaa").
+    if unique.len() * 3 < char_count {
+        score -= 2;
+    }
+
+    match score {
+        ..=2 => PasswordStrength::Weak,
+        3 => PasswordStrength::Fair,
+        4..=5 => PasswordStrength::Good,
+        _ => PasswordStrength::Strong,
+    }
+}
+
+/// Renders a compact visual strength bar below a password input field.
+pub fn render_password_strength_bar(ui: &mut egui::Ui, password: &str, lang: Language) {
+    if password.is_empty() {
+        return;
+    }
+    let strength = evaluate_password_strength(password);
+    let color = strength.color();
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::ProgressBar::new(strength.progress())
+                .desired_width(140.0)
+                .desired_height(6.0)
+                .fill(color),
+        );
+        ui.label(
+            RichText::new(format!(
+                "{}: {}",
+                tr(lang, "비밀번호 강도", "Strength", "強度"),
+                strength.label_in(lang)
+            ))
+            .size(11.5)
+            .color(color),
+        );
+    });
+}
+
+/// Generates a clean, self-contained printable HTML offline recovery sheet.
+pub fn format_printable_recovery_sheet(recovery_key: &str, lang: Language) -> String {
+    let title = tr(
+        lang,
+        "ffen 비상 복구 키 시트 (오프라인 보관용)",
+        "ffen Emergency Recovery Key Sheet (Offline Backup)",
+        "ffen 緊急リカバリーキーシート（オフライン保管用）",
+    );
+    let warning = tr(
+        lang,
+        "이 문서를 인쇄하여 안전한 오프라인 장소에 보관한 뒤, PC에서 이 HTML 파일을 삭제하세요.",
+        "Print this sheet, store it in a secure offline location, and delete this HTML file from your PC.",
+        "このシートを印刷して安全なオフライン場所に保管した後、PCからこのHTMLファイルを削除してください。",
+    );
+    let escaped_key: String = recovery_key
+        .chars()
+        .map(|c| match c {
+            '&' => "&amp;".to_string(),
+            '<' => "&lt;".to_string(),
+            '>' => "&gt;".to_string(),
+            _ => c.to_string(),
+        })
+        .collect();
+    let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>{title}</title>\n\
+         <style>body{{font-family:sans-serif;max-width:720px;margin:40px auto;padding:24px;color:#111;}}\
+         .box{{border:2px solid #0f766e;border-radius:8px;padding:20px;background:#f8fafc;}}\
+         .key{{font-family:monospace;font-size:20px;letter-spacing:1px;word-break:break-all;padding:14px;background:#fff;border:1px dashed #64748b;margin:16px 0;}}\
+         .warn{{color:#b91c1c;font-weight:bold;}}</style>\n</head>\n<body>\n\
+         <div class=\"box\">\n<h1>{title}</h1>\n<p>Generated: {timestamp}</p>\n\
+         <div class=\"key\">{escaped_key}</div>\n<p class=\"warn\">{warning}</p>\n</div>\n</body>\n</html>\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1106,5 +1324,31 @@ mod tests {
             });
             assert!(state.is_recovery_modal_open());
         }
+    }
+
+    #[test]
+    fn evaluate_password_strength_scores_weak_to_strong_properly() {
+        assert_eq!(evaluate_password_strength("short"), PasswordStrength::Weak);
+        assert_eq!(
+            evaluate_password_strength("aaaaaaaaaaaa"),
+            PasswordStrength::Weak
+        );
+        assert_eq!(
+            evaluate_password_strength("Abcdefgh12"),
+            PasswordStrength::Fair
+        );
+        assert!(evaluate_password_strength("CorrectHorse99!") >= PasswordStrength::Good);
+        assert_eq!(
+            evaluate_password_strength("Tr0ub4dor&3!LongKey"),
+            PasswordStrength::Strong
+        );
+    }
+
+    #[test]
+    fn printable_recovery_sheet_escapes_html_and_contains_key() {
+        let html = format_printable_recovery_sheet("ABCD-1234-<test>", Language::Korean);
+        assert!(html.contains("<!DOCTYPE html>"));
+        assert!(html.contains("ABCD-1234-&lt;test&gt;"));
+        assert!(!html.contains("<test>"));
     }
 }

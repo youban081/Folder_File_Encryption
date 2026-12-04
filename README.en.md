@@ -33,11 +33,11 @@ All Files in Folder
               └─▶ <name>.ffen
 ```
 
-### 3. Envelope KMS & Memory Security
+### 3. Envelope KMS, Layering Model & Memory Security
 
-- **Master Key Derivation**: Derives the master key-encryption key (KEK) from your master password using `Argon2id`.
-- **Encrypted Local Keystore**: Every file, container, and wrapper data key (DEK) is stored encrypted inside `keystore.ffen.db`, so you never have to remember individual keys.
-- **256-bit Recovery Key & Rotation**: Generates a one-time 256-bit Recovery Key on initial setup to reset a forgotten master password while keeping all vault keys intact. You can also rotate to a brand-new Recovery Key anytime in **Settings / Security** (immediately invalidating the old one).
+- **Master Key Derivation & Calibration**: Derives the master key-encryption key (KEK) from your master password using `Argon2id`, automatically calibrating parameters for the host CPU on new keystore setup (never below the 64 MiB floor).
+- **Encrypted Local Keystore & Layering Scope**: All per-file, container, and outer wrapper data keys (DEKs) are stored encrypted inside `keystore.ffen.db`. Because every layer's DEK is protected under the same keystore and master KEK, 2-layer / 3-layer nesting provides **structural defense-in-depth** (cipher diversity across `AES-256-GCM` + `XChaCha20-Poly1305`, filename/tree metadata hiding, and per-file key isolation) rather than independent separate-key security boundaries.
+- **256-bit Recovery Key, Rotation & Printable Sheet**: Generates a one-time 256-bit Recovery Key on initial setup with printable offline HTML sheet export, and supports rotating to a brand-new Recovery Key anytime in **Settings / Security**.
 - **Automatic Memory Zeroization (`zeroize`)**: All in-memory key material is immediately zeroed out on manual lock, idle auto-lock, app exit, and `Drop`.
 
 ---
@@ -48,7 +48,9 @@ All Files in Folder
 - **GUI Drag & Drop**: Drop files or folders onto the window to encrypt immediately, or drop `.ffen` vaults to auto-decrypt.
 - **Post-Encryption Original Handling & 2-Step Delete Prompt**: Choose between **Ask every time**, **Move to Recycle Bin**, **Delete permanently**, or **Secure wipe (random + zero overwrite)**. In *Ask every time* mode, a 2-step confirmation dialog appears only after 100% AEAD + SHA-256 verification succeeds (`Esc` supported).
 - **Vault Preview & Partial Decryption**: Inspect the file list and sizes inside any `.ffen` vault without decrypting the whole archive, and selectively decrypt only the files you check.
-- **Vault List Management**: Real-time search, full or partial decryption, **Relink** for moved `.ffen` files, and **Delete** (remove Keystore record only, or also delete the `.ffen` file to Recycle Bin / permanently).
+- **Vault List Management, Batch Verify & Key Rotation**: Real-time search, full/partial decryption, **Verify All** batch AEAD health check, **Re-key** (re-encrypt with fresh random data keys), **Relink** for moved `.ffen` files, and record/file deletion.
+- **Headless CLI (`ffen-cli`) & Standalone Passphrase Vaults (`.ffenp`)**: Includes `ffen-cli` for terminal/scripted recovery and a keystore-independent `.ffenp` format protected directly by a passphrase.
+- **Theme (Dark/Light), Font Scale & Password Strength Meter**: Live Dark/Light theme and accessibility font scale (`85%`–`140%`) in Settings, plus real-time password strength feedback.
 - **Watch Folder Auto-Encryption**: Real-time background encryption with configurable original handling (Keep / Recycle Bin / Permanent / Secure Wipe), **recursive subfolder watching**, and **encrypt existing files on start**.
 - **Manual & Automatic Keystore Backup**: Export/import backups manually, or set an **Auto-Backup Folder** so `keystore_auto_backup.ffen.db` updates automatically after every vault or credential change.
 - **System Tray & Idle Auto-Lock**: Optional minimize-to-tray on close, Quick Lock from tray menu, configurable idle auto-lock (5 / 15 / 30 min / Disabled), and cooperative cancellation for large jobs.

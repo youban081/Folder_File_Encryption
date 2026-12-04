@@ -10,6 +10,8 @@
 keystore.ffen.db
 *.ffen.db.lock
 *.tmp
+!tests/fixtures/**
+!tests/fixtures/v1/*
 
 # OS generated files
 .DS_Store

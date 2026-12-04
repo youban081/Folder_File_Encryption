@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 fn user_tag() -> String {
     #[cfg(unix)]
     {
+        // SAFETY: POSIX `geteuid(2)` symbol from libc with exact C ABI signature.
         unsafe extern "C" {
             fn geteuid() -> u32;
         }
@@ -16,6 +17,49 @@ fn user_tag() -> String {
     {
         "user".to_string()
     } // Windows already provides a per-user temporary directory.
+}
+
+/// Returns the available disk space in bytes for the filesystem containing `path`
+/// (walking up to the nearest existing ancestor directory), or `None` if unavailable.
+pub(crate) fn available_disk_space(path: &Path) -> Option<u64> {
+    let existing = path.ancestors().find(|p| p.exists())?;
+    let probe = if existing.is_file() {
+        existing.parent().unwrap_or(existing)
+    } else {
+        existing
+    };
+
+    #[cfg(windows)]
+    {
+        windows::available_disk_space(probe)
+    }
+    #[cfg(unix)]
+    {
+        // Use POSIX `df -Pk` to avoid architecture-specific `struct statvfs` ABI layouts.
+        let output = std::process::Command::new("df")
+            .arg("-Pk")
+            .arg(probe)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let data_line = stdout.lines().nth(1)?;
+        // POSIX `df -Pk` columns: Filesystem 1024-blocks Used Available Capacity Mounted-on
+        // Parse from the right in case the filesystem field contains spaces.
+        let cols: Vec<&str> = data_line.split_whitespace().collect();
+        if cols.len() < 4 {
+            return None;
+        }
+        let avail_kib: u64 = cols[cols.len() - 3].parse().ok()?;
+        avail_kib.checked_mul(1024)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = probe;
+        None
+    }
 }
 
 pub(crate) fn workspace_root() -> PathBuf {
@@ -75,6 +119,7 @@ pub(crate) fn publish_new(src: &Path, dst: &Path) -> io::Result<()> {
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
+        // SAFETY: Linux `renameat2(2)` syscall wrapper in libc with exact C ABI signature.
         unsafe extern "C" {
             fn renameat2(
                 olddirfd: i32,
@@ -97,6 +142,7 @@ pub(crate) fn publish_new(src: &Path, dst: &Path) -> io::Result<()> {
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
+        // SAFETY: macOS `renamex_np(2)` symbol in libSystem with exact C ABI signature.
         unsafe extern "C" {
             fn renamex_np(old: *const i8, new: *const i8, flags: u32) -> i32;
         }
@@ -215,6 +261,7 @@ mod windows {
         descriptor: *mut c_void,
         inherit: i32,
     }
+    // SAFETY: Standard Win32 advapi32 security descriptor conversion API.
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -224,11 +271,18 @@ mod windows {
             size: *mut u32,
         ) -> i32;
     }
+    // SAFETY: Standard Win32 kernel32 filesystem and heap APIs with exact ABI signatures.
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateDirectoryW(path: *const u16, attributes: *const SecurityAttributes) -> i32;
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
         fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+        fn GetDiskFreeSpaceExW(
+            directory_name: *const u16,
+            free_bytes_available_to_caller: *mut u64,
+            total_number_of_bytes: *mut u64,
+            total_number_of_free_bytes: *mut u64,
+        ) -> i32;
     }
     fn wide(path: &Path) -> Vec<u16> {
         path.as_os_str().encode_wide().chain(Some(0)).collect()
@@ -278,6 +332,26 @@ mod windows {
             Err(io::Error::last_os_error())
         } else {
             Ok(())
+        }
+    }
+    pub(super) fn available_disk_space(dir: &Path) -> Option<u64> {
+        let wide_dir = wide(dir);
+        let mut free_available: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut total_free: u64 = 0;
+        // SAFETY: `wide_dir` is NUL-terminated UTF-16 and all three out-pointers are valid aligned `u64`s.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide_dir.as_ptr(),
+                &mut free_available,
+                &mut total_bytes,
+                &mut total_free,
+            )
+        };
+        if ok != 0 {
+            Some(free_available)
+        } else {
+            None
         }
     }
 }
@@ -367,5 +441,14 @@ mod tests {
         fs::remove_file(linked).unwrap();
         drop(work);
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn available_disk_space_returns_nonzero_for_temp_dir() {
+        let tmp = std::env::temp_dir();
+        let non_existent_child = tmp.join(format!("ffen_nonexistent_{}", uuid::Uuid::new_v4()));
+        let space = available_disk_space(&non_existent_child)
+            .expect("temp dir filesystem should report available space");
+        assert!(space > 0);
     }
 }

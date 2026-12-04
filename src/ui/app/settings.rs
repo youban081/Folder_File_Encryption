@@ -46,6 +46,41 @@ impl FfenApp {
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
+                ui.label(tr(lang, "화면 테마:", "Theme:", "テーマ:"));
+                let mut theme_changed = false;
+                egui::ComboBox::from_id_salt("settings_theme_selector")
+                    .selected_text(self.theme.label_in(lang))
+                    .width(140.0)
+                    .show_ui(ui, |ui| {
+                        for mode in ThemeMode::ALL {
+                            if ui
+                                .selectable_value(&mut self.theme, mode, mode.label_in(lang))
+                                .changed()
+                            {
+                                theme_changed = true;
+                            }
+                        }
+                    });
+                if theme_changed {
+                    self.apply_theme_to_ctx(ui.ctx());
+                    self.save_config();
+                }
+
+                ui.add_space(12.0);
+                ui.label(tr(lang, "글자 크기:", "Font scale:", "文字サイズ:"));
+                let mut pct = self.font_scale_pct;
+                if ui
+                    .add(egui::Slider::new(&mut pct, 85..=140).suffix("%"))
+                    .changed()
+                {
+                    self.font_scale_pct = pct;
+                    self.apply_theme_to_ctx(ui.ctx());
+                    self.save_config();
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
                 ui.label(tr(
                     lang,
                     "유휴 자동 잠금:",

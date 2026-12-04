@@ -11,7 +11,7 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 pub use crate::config::AutoLockTimeout;
-use crate::config::{AppConfig, OriginalDeletePolicy, WatchDeletePolicy};
+use crate::config::{AppConfig, OriginalDeletePolicy, ThemeMode, WatchDeletePolicy};
 use crate::keystore::{KeyEntryKind, Keystore, VaultSummary};
 use crate::pipeline::{EncryptOptions, PipelineProgress, VaultInspection};
 use crate::ui::auth::{AuthAction, AuthState};
@@ -136,6 +136,8 @@ pub struct FfenApp {
 
     config_path: PathBuf,
     language: Language,
+    theme: ThemeMode,
+    font_scale_pct: u16,
     minimize_to_tray_on_close: bool,
 
     keystore_path: PathBuf,
@@ -211,6 +213,8 @@ impl FfenApp {
         let auto_backup_dir = config.auto_backup_dir;
 
         let language = config.language;
+        let theme = config.theme;
+        let font_scale_pct = config.font_scale_pct.clamp(85, 140);
 
         let mut app = Self {
             worker,
@@ -218,6 +222,8 @@ impl FfenApp {
             quitting: false,
             config_path,
             language,
+            theme,
+            font_scale_pct,
             minimize_to_tray_on_close: config.minimize_to_tray_on_close,
             keystore_path,
             keystore_exists,
@@ -317,9 +323,16 @@ impl FfenApp {
         ));
     }
 
+    fn apply_theme_to_ctx(&self, ctx: &egui::Context) {
+        let scale = (self.font_scale_pct.clamp(85, 140) as f32) / 100.0;
+        fonts::configure_theme_with_options(ctx, self.theme, scale);
+    }
+
     fn save_config(&mut self) {
         let cfg = AppConfig {
             language: self.language,
+            theme: self.theme,
+            font_scale_pct: self.font_scale_pct.clamp(85, 140),
             output_dir: Some(self.output_dir.clone()),
             watch_dir: self.watch_dir.clone(),
             delete_original: self.delete_policy != OriginalDeletePolicy::Ask,
@@ -916,6 +929,8 @@ mod tests {
             quitting: false,
             config_path: root.join("config.json"),
             language: Language::Korean,
+            theme: ThemeMode::Dark,
+            font_scale_pct: 100,
             minimize_to_tray_on_close: false,
             keystore_path: root.join("keystore.ffen.db"),
             keystore_exists: false,

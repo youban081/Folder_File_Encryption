@@ -33,11 +33,11 @@
               └─▶ <name>.ffen
 ```
 
-### 3. Envelope KMS & 메모리 보안
+### 3. Envelope KMS, 중첩 설계 의도 및 메모리 보안
 
-- **마스터 키 유도**: `Argon2id` KDF를 사용하여 마스터 비밀번호로부터 마스터 키(KEK)를 유도합니다.
-- **암호화된 로컬 Keystore**: 파일·컨테이너·외부 래퍼의 모든 개별 데이터 키(DEK)는 `keystore.ffen.db`에 암호화되어 저장되며, 사용자가 개별 키를 기억할 필요가 없습니다.
-- **256-bit 복구 키 (Recovery Key) & 재발급**: 최초 Keystore 생성 시 1회성 256비트 복구 키가 발급되며, 마스터 비밀번호를 분실했을 때 기존 볼트 키를 유지한 채 비밀번호를 재설정할 수 있습니다. `설정 / 보안` 탭에서 현재 마스터 비밀번호 확인 후 언제든 새 복구 키를 재발급(기존 키 즉시 무효화)할 수 있습니다.
+- **마스터 키 유도 & 동적 보정**: `Argon2id` KDF를 사용하여 마스터 비밀번호로부터 마스터 키(KEK)를 유도하며, 신규 Keystore 생성 시 실행 기기의 CPU 성능에 맞춰 파라미터를 자동 보정합니다(최소 64 MiB 이상 유지).
+- **암호화된 로컬 Keystore & 중첩 범위 안내**: 파일·컨테이너·외부 래퍼의 모든 개별 데이터 키(DEK)는 `keystore.ffen.db`에 암호화되어 저장됩니다. 모든 계층의 DEK가 동일한 Keystore와 마스터 키(KEK) 아래에서 관리되므로, 2중·3중 중첩 구조는 서로 독립된 별도 보안 경계라기보다 **알고리즘 다변화(`AES-256-GCM` + `XChaCha20-Poly1305`), 파일명·구조 메타데이터 은닉, 파일별 고유 키 격리를 위한 구조적 심층 방어(Defense-in-Depth)**로 이해해야 합니다.
+- **256-bit 복구 키 (Recovery Key), 재발급 및 인쇄용 시트**: 최초 Keystore 생성 시 1회성 256비트 복구 키가 발급되며, 인쇄용 오프라인 복구 시트(`.html`)로 저장하거나 `설정 / 보안` 탭에서 언제든 새 복구 키를 재발급(기존 키 즉시 무효화)할 수 있습니다.
 - **메모리 자동 소거 (`zeroize`)**: 잠금(Lock), 유휴 자동 잠금, 앱 종료 및 객체 해제(`Drop`) 시 메모리에 적재된 모든 키 물질을 즉시 0으로 덮어써 안전하게 소거합니다.
 
 ---
@@ -48,7 +48,9 @@
 - **GUI 드래그 앤 드롭**: 파일·폴더를 창에 끌어다 놓아 즉시 암호화하고, `.ffen` 볼트를 드롭해 자동 복호화합니다.
 - **암호화 후 원본 처리 정책 & 2단계 삭제 확인**: **매번 물어보기 / 휴지통으로 이동 / 완전히 삭제 / 보안 삭제(난수+0 덮어쓰기)** 중 선택할 수 있습니다. `매번 물어보기` 모드에서는 AEAD+SHA-256 무결성 검증이 100% 통과한 뒤 2단계 확인 창이 표시됩니다(`Esc` 지원).
 - **볼트 미리보기 & 부분 복호화**: 대용량 폴더 볼트를 전부 풀지 않고도 내부 파일 목록과 크기를 먼저 조회해 원하는 파일만 체크하여 선택 복호화할 수 있습니다.
-- **볼트 목록 관리**: 실시간 볼트 검색, 전체/선택 복호화, 이동된 `.ffen` 파일 경로 재지정(Relink), **기록만 삭제 또는 `.ffen` 파일까지 함께 삭제(휴지통/완전 삭제)**를 지원합니다.
+- **볼트 목록 관리, 일괄 검사 및 키 교체**: 실시간 볼트 검색, 전체/선택 복호화, **전체 볼트 AEAD 일괄 검사(Verify All)**, **새 데이터 키로 재암호화(키 교체/Re-key)**, 이동된 `.ffen` 파일 경로 재지정(Relink), 기록만 삭제 또는 `.ffen` 파일까지 함께 삭제를 지원합니다.
+- **헤드리스 CLI 복구 도구 (`ffen-cli`) & 독립 비밀번호 볼트 (`.ffenp`)**: GUI 없이 터미널·스크립트에서 복호화·일괄 검증·재암호화할 수 있는 `ffen-cli`와, `keystore.ffen.db` 없이 비밀번호만으로 파일을 암호화·복호화하는 독립 `.ffenp` 포맷을 제공합니다.
+- **테마(다크/라이트), 글자 크기 접근성 & 비밀번호 강도 표시**: `설정 / 보안` 탭에서 다크/라이트 테마와 글자 크기 배율(85%~140%)을 실시간 변경할 수 있으며, 비밀번호 설정 시 강도 측정 바를 제공합니다.
 - **감시 폴더(Watch Folder) 자동 암호화**: 실시간 감지 자동 암호화, 원본 처리 방식 선택(보존/휴지통/완전 삭제/보안 삭제), **하위 폴더 포함 재귀 감시**, **시작 시 기존 파일 일괄 암호화**를 지원합니다.
 - **Keystore 수동/자동 백업 & 가져오기**: 수동 백업 내보내기/가져오기와 함께, **자동 백업 폴더**를 지정하면 볼트 생성·비밀번호 변경·복구 키 재발급·기록 변경 시마다 `keystore_auto_backup.ffen.db`를 자동 갱신합니다.
 - **시스템 트레이 & 유휴 자동 잠금**: 창 닫기(X) 시 트레이 최소화, 빠른 잠금(Quick Lock), 5분/15분/30분/사용 안 함 자동 잠금, 협동적 작업 취소(Cooperative Cancellation)를 제공합니다.
@@ -60,41 +62,42 @@
 
 ```text
 folder_file_encryption/
-├── .github/workflows/ci.yml  # Windows/Linux 빌드 및 테스트 CI
+├── .github/
+│   ├── dependabot.yml        # Cargo / GitHub Actions 주간 의존성 자동 점검
+│   └── workflows/
+│       ├── ci.yml            # Windows/Linux/macOS 빌드·테스트, MSRV 1.89, cargo-deny CI
+│       └── release.yml       # 태그 기반 멀티플랫폼 릴리스, 선택적 Windows 서명, SHA256SUMS
 ├── Cargo.toml                # 패키지 메타데이터 및 의존성
 ├── Cargo.lock                # 의존성 잠금 파일
+├── CHANGELOG.md              # 버전 이력 및 포맷 호환성 매트릭스
+├── deny.toml                 # 공급망 보안·라이선스 정책 (cargo-deny)
 ├── SECURITY.md               # 보안 정책, 위협 모델 및 한계
-├── README.md                 # 한국어 문서
-├── README.en.md              # English documentation
-├── README.ja.md              # 日本語ドキュメント
+├── README.md / README.en.md / README.ja.md
 ├── docs/
-│   └── FORMAT.md             # .ffen 바이너리 및 Keystore 포맷 명세 (v1)
+│   ├── FORMAT.md             # .ffen 바이너리 및 Keystore 포맷 명세 (v1)
+│   └── AUDIT_READINESS.md    # 외부 보안 감사 준비 가이드 및 unsafe 감사 목록
 ├── tests/
+│   ├── compat_fixtures.rs    # 동결된 v1 .ffen / .evault 하위 호환성 회귀 테스트
+│   ├── fixtures/v1/          # 동결된 v1 테스트 볼트 및 Keystore 픽스처
 │   └── fuzz_parsers.rs       # 헤더·AEAD 스트림·Keystore·볼트 파서 퍼즈 테스트
 └── src/
-    ├── main.rs               # 애플리케이션 진입점 (eframe/egui 실행)
+    ├── main.rs               # GUI 애플리케이션 진입점 (eframe/egui, 앱 아이콘)
+    ├── bin/ffen-cli.rs       # 헤드리스 CLI 및 비상 복구 도구
     ├── lib.rs                # 라이브러리 모듈 내보내기
     ├── crypto.rs             # AES-256-GCM, XChaCha20-Poly1305, Argon2id, SHA-256 구현
-    ├── keystore.rs           # Envelope KMS, keystore.ffen.db 관리, 복구 키 재발급 및 zeroize
-    ├── pipeline.rs           # 2중/3중 중첩 암호화·복호화, 미리보기, 부분 복호화, 보안 삭제
-    ├── secure_fs.rs          # 소유자 전용 스테이징, 링크/리파스 포인트 차단, 원자적 게시
-    ├── worker.rs             # 백그라운드 작업자 스레드, Watch Folder 감시, 자동 백업, 작업 취소
-    ├── config.rs             # 영구 환경 설정 (config.json) 및 다국어/삭제 정책 타입
+    ├── keystore.rs           # Envelope KMS, Argon2id 동적 보정, 복구 키 재발급 및 zeroize
+    ├── pipeline/             # encrypt, decrypt, archive, wipe, maintenance(검증/키교체), standalone(.ffenp)
+    ├── secure_fs.rs          # 소유자 전용 스테이징, 링크/리파스 차단, 디스크 공간 확인, 원자적 게시
+    ├── worker/               # 백그라운드 작업자 스레드, Watch Folder, 자동 백업, 작업 취소
+    ├── config.rs             # 영구 환경 설정 (config.json), 테마/글자 크기/언어/삭제 정책
     ├── error.rs              # 통합 오류 타입 (FfenError)
     └── ui/
-        ├── mod.rs            # UI 모듈 구성
-        ├── app/
-        │   ├── mod.rs        # FfenApp 상태, 헤더/탭/로그, eframe::App 및 공통 UI 헬퍼
-        │   ├── events.rs     # 워커·트레이 이벤트 폴링, 유휴 자동 잠금, 드래그 앤 드롭
-        │   ├── workspace.rs  # 메인 워크스페이스, 드롭 존, 암호화 제어, Watch Folder 패널
-        │   ├── vault_list.rs # 볼트 목록, 실시간 검색, 복호화/미리보기/재연결/삭제 액션
-        │   ├── settings.rs   # 설정 / 보안 탭 및 언어 선택 탭
-        │   └── modals.rs     # 2단계 원본 삭제, 볼트 삭제, 볼트 미리보기/부분 복호화 모달
-        ├── auth.rs           # 최초 설정, 잠금 해제, 복구 키 비밀번호 재설정 UI
-        ├── fonts.rs          # 크로스 플랫폼(Windows/Linux/macOS) 언어별 CJK 시스템 폰트 로더
+        ├── app/              # mod, events, workspace, vault_list, settings, modals
+        ├── auth.rs           # 초기 설정, 잠금 해제, 복구 키 모달, 비밀번호 강도, 인쇄용 시트
+        ├── fonts.rs          # 크로스 플랫폼(Windows/Linux/macOS) CJK 폰트 및 다크/라이트 테마
         ├── i18n.rs           # 한국어/영어/일본어 다국어 번역 헬퍼 및 창 타이틀
         ├── manual.rs         # 내장 다국어 '사용 설명서' 탭
-        └── tray.rs           # 시스템 트레이 아이콘 및 메뉴 연동
+        └── tray.rs           # 시스템 트레이 및 공유 프로시저럴 앱 아이콘
 ```
 
 ---

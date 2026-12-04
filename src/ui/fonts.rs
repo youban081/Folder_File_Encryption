@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Visuals};
 
-use crate::config::Language;
+use crate::config::{Language, ThemeMode};
 
 const KOREAN_FONT_NAME: &str = "korean_primary";
 const JAPANESE_FONT_NAME: &str = "japanese_primary";
@@ -261,24 +261,59 @@ pub fn configure_fonts_for_language(ctx: &egui::Context, lang: Language) -> Opti
     Some(primary_path)
 }
 
-/// Applies a clean, modern dark theme tuned for `ffen`.
+/// Applies the default dark theme tuned for `ffen` at 100% font scale.
 pub fn configure_theme(ctx: &egui::Context) {
-    let mut visuals = Visuals::dark();
+    configure_theme_with_options(ctx, ThemeMode::Dark, 1.0);
+}
 
-    // Deep slate palette
-    visuals.panel_fill = Color32::from_rgb(17, 20, 27);
-    visuals.window_fill = Color32::from_rgb(22, 26, 35);
-    visuals.extreme_bg_color = Color32::from_rgb(12, 15, 21);
-    visuals.faint_bg_color = Color32::from_rgb(24, 29, 40);
+/// Applies the selected light or dark theme and accessibility font scale (`0.85..=1.40`).
+pub fn configure_theme_with_options(ctx: &egui::Context, theme: ThemeMode, font_scale: f32) {
+    let scale = font_scale.clamp(0.85, 1.40);
+    let mut visuals = match theme {
+        ThemeMode::Dark => {
+            let mut v = Visuals::dark();
+            v.panel_fill = Color32::from_rgb(17, 20, 27);
+            v.window_fill = Color32::from_rgb(22, 26, 35);
+            v.extreme_bg_color = Color32::from_rgb(12, 15, 21);
+            v.faint_bg_color = Color32::from_rgb(24, 29, 40);
 
-    // Accent & selection colors (teal / cyan)
-    let accent = Color32::from_rgb(45, 212, 191);
-    let accent_dim = Color32::from_rgb(20, 90, 95);
-    visuals.selection.bg_fill = accent_dim;
-    visuals.selection.stroke = Stroke::new(1.0_f32, accent);
-    visuals.hyperlink_color = accent;
+            let accent = Color32::from_rgb(45, 212, 191);
+            let accent_dim = Color32::from_rgb(20, 90, 95);
+            v.selection.bg_fill = accent_dim;
+            v.selection.stroke = Stroke::new(1.0_f32, accent);
+            v.hyperlink_color = accent;
 
-    // Widget styling
+            v.widgets.noninteractive.bg_fill = Color32::from_rgb(24, 29, 39);
+            v.widgets.noninteractive.bg_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgb(42, 49, 64));
+
+            v.widgets.inactive.bg_fill = Color32::from_rgb(31, 38, 52);
+            v.widgets.inactive.weak_bg_fill = Color32::from_rgb(31, 38, 52);
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(52, 62, 82));
+
+            v.widgets.hovered.bg_fill = Color32::from_rgb(40, 50, 68);
+            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(40, 50, 68);
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
+
+            v.widgets.active.bg_fill = Color32::from_rgb(25, 115, 112);
+            v.widgets.active.weak_bg_fill = Color32::from_rgb(25, 115, 112);
+            v.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
+            v
+        }
+        ThemeMode::Light => {
+            let mut v = Visuals::light();
+            let accent = Color32::from_rgb(13, 148, 136);
+            v.panel_fill = Color32::from_rgb(244, 246, 250);
+            v.window_fill = Color32::from_rgb(255, 255, 255);
+            v.extreme_bg_color = Color32::from_rgb(235, 240, 247);
+            v.faint_bg_color = Color32::from_rgb(241, 245, 249);
+            v.selection.bg_fill = Color32::from_rgb(204, 251, 241);
+            v.selection.stroke = Stroke::new(1.0_f32, accent);
+            v.hyperlink_color = accent;
+            v
+        }
+    };
+
     let rounding = CornerRadius::same(6);
     visuals.window_corner_radius = CornerRadius::same(10);
     visuals.widgets.noninteractive.corner_radius = rounding;
@@ -287,28 +322,24 @@ pub fn configure_theme(ctx: &egui::Context) {
     visuals.widgets.active.corner_radius = rounding;
     visuals.widgets.open.corner_radius = rounding;
 
-    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(24, 29, 39);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(42, 49, 64));
-
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(31, 38, 52);
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(31, 38, 52);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(52, 62, 82));
-
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 50, 68);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(40, 50, 68);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
-
-    visuals.widgets.active.bg_fill = Color32::from_rgb(25, 115, 112);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(25, 115, 112);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
-
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
     style.spacing.window_margin = egui::Margin::same(14);
+    for font_id in style.text_styles.values_mut() {
+        let base = match font_id.size.round() as i32 {
+            ..=10 => 10.0,
+            11..=13 => 12.5,
+            14..=16 => 14.0,
+            17..=20 => 18.0,
+            _ => 22.0,
+        };
+        font_id.size = base * scale;
+    }
     ctx.set_style(style);
+    ctx.set_zoom_factor(scale);
 }
 
 #[cfg(test)]

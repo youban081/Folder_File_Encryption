@@ -216,6 +216,47 @@ impl FfenApp {
                 WorkerEvent::Log { level, message } => {
                     self.push_log(level, message);
                 }
+                WorkerEvent::VaultHealthChecked(report) => {
+                    let level = if report.corrupted > 0 {
+                        LogLevel::Error
+                    } else if report.missing > 0 {
+                        LogLevel::Warning
+                    } else {
+                        LogLevel::Success
+                    };
+                    let msg = match self.language {
+                        Language::Korean => format!(
+                            "전체 볼트 검사 완료: 정상 {}/{}, 경로 누락 {}, 손상 {}",
+                            report.healthy, report.total, report.missing, report.corrupted
+                        ),
+                        Language::English => format!(
+                            "Vault health check complete: {}/{} healthy, {} missing, {} corrupted",
+                            report.healthy, report.total, report.missing, report.corrupted
+                        ),
+                        Language::Japanese => format!(
+                            "全ボルト検証完了: 正常 {}/{}, 不在 {}, 破損 {}",
+                            report.healthy, report.total, report.missing, report.corrupted
+                        ),
+                    };
+                    self.push_log(level, msg);
+                }
+                WorkerEvent::ReencryptCompleted(res) => {
+                    let msg = match self.language {
+                        Language::Korean => format!(
+                            "키 교체(재암호화) 완료: 새 볼트 {}",
+                            res.new_vault_path.display()
+                        ),
+                        Language::English => format!(
+                            "Key rotation (re-encryption) complete: {}",
+                            res.new_vault_path.display()
+                        ),
+                        Language::Japanese => format!(
+                            "鍵ローテーション（再暗号化）完了: {}",
+                            res.new_vault_path.display()
+                        ),
+                    };
+                    self.push_log(LogLevel::Success, msg);
+                }
                 WorkerEvent::Error(msg) => {
                     if !self.unlocked {
                         self.auth.set_error(msg);

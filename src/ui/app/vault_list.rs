@@ -29,6 +29,27 @@ impl FfenApp {
                         self.send_command(WorkerCommand::RefreshVaults);
                     }
 
+                    if ui
+                        .add_enabled(
+                            !self.busy && !self.vault_cache.is_empty(),
+                            egui::Button::new(tr(
+                                lang,
+                                "전체 검사",
+                                "Verify All",
+                                "一括検証",
+                            )),
+                        )
+                        .on_hover_text(tr(
+                            lang,
+                            "복호화 없이 등록된 모든 볼트의 AEAD 무결성을 일괄 점검합니다.",
+                            "Verify AEAD integrity of all registered vaults without decrypting to disk.",
+                            "復号せずに登録済み全ボルトのAEAD整合性を一括検証します。",
+                        ))
+                        .clicked()
+                    {
+                        self.send_command(WorkerCommand::VerifyAllVaults);
+                    }
+
                     if !self.vault_search.is_empty() && ui.small_button("✕").clicked() {
                         self.vault_search.clear();
                         search_changed = true;
@@ -88,6 +109,7 @@ impl FfenApp {
 
             let mut decrypt_request: Option<PathBuf> = None;
             let mut inspect_request: Option<PathBuf> = None;
+            let mut reencrypt_request: Option<PathBuf> = None;
             let mut relink_request: Option<(Uuid, PathBuf)> = None;
             let mut open_delete_modal: Option<PendingVaultDelete> = None;
             let busy = self.busy;
@@ -231,6 +253,29 @@ impl FfenApp {
                                                 !busy && has_path,
                                                 egui::Button::new(tr(
                                                     lang,
+                                                    "키 교체",
+                                                    "Re-key",
+                                                    "鍵交換",
+                                                )),
+                                            )
+                                            .on_hover_text(tr(
+                                                lang,
+                                                "새 랜덤 데이터 키로 볼트를 재암호화해 새 .ffen 파일을 생성합니다.",
+                                                "Re-encrypt this vault with fresh random data keys into a new .ffen file.",
+                                                "新しいランダム鍵でボルトを再暗号化し、新しい .ffen ファイルを作成します。",
+                                            ))
+                                            .clicked()
+                                        {
+                                            if let Some(path_str) = &vault.vault_path {
+                                                reencrypt_request = Some(PathBuf::from(path_str));
+                                            }
+                                        }
+
+                                        if ui
+                                            .add_enabled(
+                                                !busy && has_path,
+                                                egui::Button::new(tr(
+                                                    lang,
                                                     "미리보기",
                                                     "Preview",
                                                     "プレビュー",
@@ -299,6 +344,12 @@ impl FfenApp {
             }
             if let Some(vault_path) = inspect_request {
                 self.send_command(WorkerCommand::InspectVault { vault_path });
+            }
+            if let Some(vault_path) = reencrypt_request {
+                self.send_command(WorkerCommand::ReencryptVault {
+                    vault_path,
+                    output_dir: self.output_dir.clone(),
+                });
             }
             if let Some((vault_id, new_path)) = relink_request {
                 self.send_command(WorkerCommand::RelinkVault { vault_id, new_path });

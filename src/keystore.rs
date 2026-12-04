@@ -164,6 +164,50 @@ impl KdfParams {
         Ok(())
     }
 
+    /// Benchmarks Argon2id on the current CPU and returns parameters tuned to take
+    /// approximately `target` (never weaker than [`KdfParams::default()`] and always
+    /// within the validated security bounds).
+    pub fn calibrate(target: std::time::Duration) -> Self {
+        let baseline = Self::default();
+        let probe_salt = [0xA5u8; SALT_LEN];
+        let started = std::time::Instant::now();
+        if derive_kek(b"ffen-kdf-calibration-probe", &probe_salt, baseline).is_err() {
+            return baseline;
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= target || elapsed.is_zero() {
+            return baseline;
+        }
+
+        // Scale memory first (up to 256 MiB) for GPU/ASIC resistance, then iterations (up to 6).
+        let ratio = (target.as_secs_f64() / elapsed.as_secs_f64()).clamp(1.0, 8.0);
+        let mut m_cost = baseline.m_cost;
+        let mut t_cost = baseline.t_cost;
+
+        if ratio >= 3.5 {
+            m_cost = (baseline.m_cost * 4).min(262_144);
+        } else if ratio >= 1.8 {
+            m_cost = (baseline.m_cost * 2).min(131_072);
+        }
+
+        let mem_factor = (m_cost as f64) / (baseline.m_cost as f64);
+        let remaining_ratio = ratio / mem_factor;
+        if remaining_ratio >= 1.35 {
+            t_cost = ((baseline.t_cost as f64 * remaining_ratio).round() as u32).clamp(3, 6);
+        }
+
+        let calibrated = Self {
+            m_cost,
+            t_cost,
+            p_cost: baseline.p_cost,
+        };
+        if calibrated.validate().is_ok() {
+            calibrated
+        } else {
+            baseline
+        }
+    }
+
     /// Lightweight Argon2id parameters (at the minimum valid security floor) for fast unit tests.
     #[cfg(test)]
     pub fn fast_for_test() -> Self {
@@ -257,6 +301,13 @@ impl Keystore {
     /// encrypted envelope atomically to disk, and returns `(keystore, recovery_key_string)`.
     pub fn initialize(path: &Path, master_password: &str) -> Result<(Self, String)> {
         Self::initialize_with_params(path, master_password, KdfParams::default())
+    }
+
+    /// Creates a new keystore using Argon2id parameters dynamically calibrated for this machine
+    /// (~500 ms target unlock latency, never weaker than [`KdfParams::default()`]).
+    pub fn initialize_calibrated(path: &Path, master_password: &str) -> Result<(Self, String)> {
+        let params = KdfParams::calibrate(std::time::Duration::from_millis(500));
+        Self::initialize_with_params(path, master_password, params)
     }
 
     /// Initializes a new encrypted keystore with explicit Argon2id KDF parameters.
