@@ -30,7 +30,7 @@ path = "src/bin/ffen-cli.rs"
 # GUI / OS integration (optional: disabled for headless CLI builds via `--no-default-features`)
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"], optional = true }
 egui = { version = "0.31", default-features = false, features = ["default_fonts"], optional = true }
-rfd = { version = "0.15", optional = true }
+rfd = { version = "0.18", optional = true }
 tray-icon = { version = "0.19", optional = true }
 notify-rust = { version = "4", optional = true }
 arboard = { version = "3", optional = true }
