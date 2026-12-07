@@ -52,14 +52,17 @@ impl FfenApp {
             });
         }
 
+        let pal = ThemePalette::for_ctx(ctx);
+        let modal_w = (ctx.content_rect().width() - 32.0).clamp(320.0, 540.0);
+        let busy = self.busy;
         egui::Window::new(title)
             .id(egui::Id::unique("delete_original_modal_window"))
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .min_width(540.0)
-            .max_width(540.0)
+            .min_width(modal_w)
+            .max_width(modal_w)
             .show(ctx, |ui| {
                 match pending_snapshot.step {
                     DeleteOriginalStep::ConfirmDelete => {
@@ -111,11 +114,16 @@ impl FfenApp {
                             RichText::new(prompt_text)
                                 .size(14.0)
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(pal.text_primary),
                         );
 
                         ui.add_space(8.0);
-                        render_delete_target_list(ui, &pending_snapshot.paths, lang);
+                        render_delete_target_list(
+                            ui,
+                            &pending_snapshot.paths,
+                            &pending_snapshot.is_dirs,
+                            lang,
+                        );
 
                         ui.add_space(12.0);
                         ui.separator();
@@ -123,7 +131,8 @@ impl FfenApp {
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
-                                .add(
+                                .add_enabled(
+                                    !busy,
                                     egui::Button::new(
                                         RichText::new(tr(lang, "삭제", "Delete", "削除"))
                                             .strong()
@@ -185,11 +194,16 @@ impl FfenApp {
                             RichText::new(prompt_text)
                                 .size(14.0)
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(pal.text_primary),
                         );
 
                         ui.add_space(8.0);
-                        render_delete_target_list(ui, &pending_snapshot.paths, lang);
+                        render_delete_target_list(
+                            ui,
+                            &pending_snapshot.paths,
+                            &pending_snapshot.is_dirs,
+                            lang,
+                        );
 
                         ui.add_space(10.0);
 
@@ -403,6 +417,9 @@ impl FfenApp {
             action = Some(VaultDeleteAction::Cancel);
         }
 
+        let pal = ThemePalette::for_ctx(ctx);
+        let modal_w = (ctx.content_rect().width() - 32.0).clamp(320.0, 500.0);
+        let busy = self.busy;
         egui::Window::new(tr(
             lang,
             "볼트 삭제 확인",
@@ -414,8 +431,8 @@ impl FfenApp {
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .min_width(500.0)
-        .max_width(500.0)
+        .min_width(modal_w)
+        .max_width(modal_w)
         .show(ctx, |ui| {
             let prompt = match lang {
                 Language::Korean => {
@@ -432,7 +449,7 @@ impl FfenApp {
                 RichText::new(prompt)
                     .size(14.0)
                     .strong()
-                    .color(Color32::WHITE),
+                    .color(pal.text_primary),
             );
             ui.add_space(6.0);
             if let Some(p) = &pending.vault_path {
@@ -440,7 +457,7 @@ impl FfenApp {
                     RichText::new(p.display().to_string())
                         .monospace()
                         .size(11.5)
-                        .color(Color32::from_rgb(148, 163, 184)),
+                        .color(pal.text_muted),
                 );
             }
             ui.add_space(8.0);
@@ -479,7 +496,8 @@ impl FfenApp {
                 }
 
                 if ui
-                    .add(
+                    .add_enabled(
+                        !busy,
                         egui::Button::new(
                             RichText::new(tr(
                                 lang,
@@ -504,7 +522,8 @@ impl FfenApp {
 
                 if pending.file_exists {
                     if ui
-                        .add(
+                        .add_enabled(
+                            !busy,
                             egui::Button::new(
                                 RichText::new(tr(
                                     lang,
@@ -585,12 +604,8 @@ impl FfenApp {
 
         if let Some(preview) = &mut self.vault_preview {
             let total_entries = preview.inspection.entries.len();
-            let total_bytes: u64 = preview
-                .inspection
-                .entries
-                .iter()
-                .map(|e| e.plaintext_size)
-                .sum();
+            let total_bytes = preview.total_bytes;
+            let modal_w = (ctx.content_rect().width() - 32.0).clamp(320.0, 580.0);
 
             let title = format!(
                 "{} — {}",
@@ -603,8 +618,8 @@ impl FfenApp {
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .min_width(580.0)
-                .max_width(580.0)
+                .min_width(modal_w)
+                .max_width(modal_w)
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let layers_badge = match lang {
@@ -647,7 +662,7 @@ impl FfenApp {
                         ui.label(
                             RichText::new(summary_text)
                                 .size(12.5)
-                                .color(Color32::from_rgb(203, 213, 225)),
+                                .color(pal.text_secondary),
                         );
                     });
 
@@ -655,13 +670,10 @@ impl FfenApp {
 
                     let query = preview.search.trim().to_lowercase();
                     let matching_indices: Vec<usize> = preview
-                        .inspection
-                        .entries
+                        .rel_paths_lower
                         .iter()
                         .enumerate()
-                        .filter(|(_, e)| {
-                            query.is_empty() || e.rel_path.to_lowercase().contains(&query)
-                        })
+                        .filter(|(_, lower)| query.is_empty() || lower.contains(&query))
                         .map(|(idx, _)| idx)
                         .collect();
 
@@ -676,7 +688,7 @@ impl FfenApp {
                                 ))
                                 .desired_width(260.0),
                         );
-                        if search_resp.has_focus() && esc_pressed {
+                        if (search_resp.has_focus() || search_resp.lost_focus()) && esc_pressed {
                             close_modal = false;
                         }
                         if ui
@@ -861,10 +873,16 @@ impl FfenApp {
     }
 }
 
-fn render_delete_target_list(ui: &mut egui::Ui, paths: &[PathBuf], lang: Language) {
+fn render_delete_target_list(
+    ui: &mut egui::Ui,
+    paths: &[PathBuf],
+    is_dirs: &[bool],
+    lang: Language,
+) {
+    let pal = ThemePalette::for_ctx(ui.ctx());
     Frame::new()
-        .fill(Color32::from_rgb(14, 18, 26))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 66)))
+        .fill(pal.inset_bg)
+        .stroke(Stroke::new(1.0_f32, pal.card_stroke))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -874,8 +892,8 @@ fn render_delete_target_list(ui: &mut egui::Ui, paths: &[PathBuf], lang: Languag
                 .max_height(140.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    for path in paths {
-                        let is_dir = path.is_dir();
+                    for (idx, path) in paths.iter().enumerate() {
+                        let is_dir = is_dirs.get(idx).copied().unwrap_or(false);
                         let name = path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -903,14 +921,14 @@ fn render_delete_target_list(ui: &mut egui::Ui, paths: &[PathBuf], lang: Languag
                                     RichText::new(&name)
                                         .size(12.5)
                                         .strong()
-                                        .color(Color32::from_rgb(226, 232, 240)),
+                                        .color(pal.text_primary),
                                 );
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&path_str)
                                             .monospace()
                                             .size(11.0)
-                                            .color(Color32::from_rgb(148, 163, 184)),
+                                            .color(pal.text_muted),
                                     )
                                     .truncate(),
                                 )

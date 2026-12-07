@@ -154,6 +154,7 @@ pub enum WorkerCommand {
         delete_mode: Option<OriginalDeleteMode>,
         recursive: bool,
         encrypt_existing: bool,
+        compress: bool,
     },
     StopWatchFolder,
     /// Verifies complete restoration of every registered vault in private temporary storage.
@@ -341,6 +342,7 @@ impl std::fmt::Debug for WorkerCommand {
                 delete_mode,
                 recursive,
                 encrypt_existing,
+                compress,
             } => f
                 .debug_struct("StartWatchFolderWithOptions")
                 .field("watch_dir", watch_dir)
@@ -348,6 +350,7 @@ impl std::fmt::Debug for WorkerCommand {
                 .field("delete_mode", delete_mode)
                 .field("recursive", recursive)
                 .field("encrypt_existing", encrypt_existing)
+                .field("compress", compress)
                 .finish(),
             Self::StopWatchFolder => f.write_str("StopWatchFolder"),
             Self::VerifyAllVaults => f.write_str("VerifyAllVaults"),
@@ -701,22 +704,22 @@ impl WorkerState {
         }
     }
 
-    fn next_watch_delay(&self) -> Option<Duration> {
+    fn next_watch_deadline(&self) -> Option<Instant> {
         let active = self.watcher.as_ref()?;
+        let now = Instant::now();
         if self.watch_overflow.load(Ordering::Relaxed) {
-            return Some(WATCH_TICK);
+            return Some(now);
         }
         if active.pending.is_empty() {
             return None;
         }
-        let now = Instant::now();
-        let min_remaining = active
+        let earliest = active
             .pending
             .values()
-            .map(|item| WATCH_DEBOUNCE.saturating_sub(now.duration_since(item.last_event)))
+            .map(|item| item.last_event + WATCH_DEBOUNCE)
             .min()
-            .unwrap_or(Duration::ZERO);
-        Some(min_remaining.max(WATCH_TICK))
+            .unwrap_or(now);
+        Some(earliest)
     }
 
     fn reset_cancellation(&self) {
@@ -729,12 +732,33 @@ impl WorkerState {
     }
 
     fn run(&mut self, cmd_rx: Receiver<WorkerCommand>) {
+        let mut next_deadline: Option<Instant> = None;
         loop {
             if self.finish_pending_lock(&cmd_rx) {
                 return;
             }
-            if let Some(delay) = self.next_watch_delay() {
-                let tick = after(delay);
+            // Handle watch overflow immediately without waiting for timer ticks.
+            if self.watcher.is_some() && self.watch_overflow.load(Ordering::Relaxed) {
+                self.process_ready_watch_items();
+                next_deadline = None;
+                continue;
+            }
+            // Keep a persistent deadline across watch_rx wakeups so continuous event traffic
+            // cannot starve `process_ready_watch_items()`.
+            let computed = self.next_watch_deadline();
+            next_deadline = match (next_deadline, computed) {
+                (Some(prev), Some(curr)) => Some(prev.min(curr)),
+                (None, Some(curr)) => Some(curr),
+                (_, None) => None,
+            };
+            if let Some(deadline) = next_deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    next_deadline = None;
+                    self.process_ready_watch_items();
+                    continue;
+                }
+                let tick = after(deadline.saturating_duration_since(now).max(WATCH_TICK));
                 select! {
                     recv(cmd_rx) -> msg => {
                         match msg {
@@ -754,10 +778,12 @@ impl WorkerState {
                             Ok(res) => self.handle_watch_event(res),
                             Err(_) => {
                                 self.stop_watcher(true);
+                                next_deadline = None;
                             }
                         }
                     }
                     recv(tick) -> _ => {
+                        next_deadline = None;
                         self.process_ready_watch_items();
                     }
                 }
@@ -970,6 +996,7 @@ impl WorkerState {
                     delete_mode,
                     false,
                     false,
+                    false,
                 );
                 false
             }
@@ -979,6 +1006,7 @@ impl WorkerState {
                 delete_mode,
                 recursive,
                 encrypt_existing,
+                compress,
             } => {
                 self.handle_start_watch_folder_with_options(
                     watch_dir,
@@ -986,6 +1014,7 @@ impl WorkerState {
                     delete_mode,
                     recursive,
                     encrypt_existing,
+                    compress,
                 );
                 false
             }
@@ -1222,6 +1251,7 @@ impl WorkerState {
         if self.watcher.is_some() {
             self.stop_watcher(false);
         }
+        self.pending_deletions.clear();
         if let Some(mut ks) = self.keystore.take() {
             ks.lock();
         }
@@ -1257,6 +1287,7 @@ impl WorkerState {
         if self.watcher.is_some() {
             self.stop_watcher(false);
         }
+        self.pending_deletions.clear();
         if let Some(mut ks) = self.keystore.take() {
             ks.lock();
         }
@@ -1292,6 +1323,7 @@ impl WorkerState {
         if self.watcher.is_some() {
             self.stop_watcher(false);
         }
+        self.pending_deletions.clear();
         if let Some(mut ks) = self.keystore.take() {
             ks.lock();
         }
@@ -1503,8 +1535,35 @@ impl WorkerState {
 
         // Delete the vault file BEFORE removing its key from the keystore so a failed file
         // deletion (e.g., locked file or permission error) never permanently destroys the key.
+        // Verify the target is a regular `.ffen` file matching `vault_id` so a stale or
+        // mismatched path can never delete an unrelated file or directory.
         if let (Some(path), Some(mode)) = (&vault_path, delete_file_mode) {
-            if path.exists() {
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                if !meta.is_file() || meta.file_type().is_symlink() {
+                    self.emitter.error(format!(
+                        "Refused to delete non-regular vault path '{}' (keystore record preserved)",
+                        path.display()
+                    ));
+                    return;
+                }
+                match crate::crypto::read_vault_header(path) {
+                    Ok(header) if header.entry_id == vault_id => {}
+                    Ok(header) => {
+                        self.emitter.error(format!(
+                            "Refused to delete '{}': vault ID mismatch (expected {vault_id}, got {}); keystore record preserved",
+                            path.display(),
+                            header.entry_id
+                        ));
+                        return;
+                    }
+                    Err(e) => {
+                        self.emitter.error(format!(
+                            "Refused to delete '{}': could not verify vault header ({e}); keystore record preserved",
+                            path.display()
+                        ));
+                        return;
+                    }
+                }
                 match pipeline::delete_original_path(path, mode) {
                     Ok(()) => {
                         self.emitter.log(
@@ -1726,26 +1785,23 @@ impl WorkerState {
                 ));
                 continue;
             };
-            if let Err(e) = snapshot
-                .verify(&path, Some(&self.cancel_flag))
-                .and_then(|()| {
-                    if pipeline::hash_file_with_cancel(&vault_path, Some(&self.cancel_flag))?
-                        != digest
-                    {
-                        return Err(FfenError::IntegrityCheckFailed(
-                            "Vault changed after encryption; original retained".into(),
-                        ));
-                    }
-                    let ks = self.keystore.as_ref().ok_or(FfenError::KeystoreLocked)?;
-                    ks.verify_persisted()?;
-                    pipeline::verify_vault_deep(
-                        &vault_path,
-                        ks,
-                        Some(Arc::clone(&self.cancel_flag)),
-                    )?;
-                    Ok(())
-                })
-            {
+            // Verify vault digest, persisted keystore, and deep vault integrity FIRST, then
+            // verify the original source snapshot immediately before deletion to minimize the
+            // TOCTOU race window.
+            let verify_res = (|| -> crate::error::Result<()> {
+                if pipeline::hash_file_with_cancel(&vault_path, Some(&self.cancel_flag))? != digest
+                {
+                    return Err(FfenError::IntegrityCheckFailed(
+                        "Vault changed after encryption; original retained".into(),
+                    ));
+                }
+                let ks = self.keystore.as_ref().ok_or(FfenError::KeystoreLocked)?;
+                ks.verify_persisted()?;
+                pipeline::verify_vault_deep(&vault_path, ks, Some(Arc::clone(&self.cancel_flag)))?;
+                snapshot.verify(&path, Some(&self.cancel_flag))?;
+                Ok(())
+            })();
+            if let Err(e) = verify_res {
                 self.emitter
                     .error(format!("Original retained '{}': {e}", path.display()));
                 continue;
@@ -1930,6 +1986,7 @@ impl WorkerState {
         delete_mode: Option<OriginalDeleteMode>,
         recursive: bool,
         encrypt_existing: bool,
+        compress: bool,
     ) {
         if self.keystore.is_none() {
             self.emitter.error(FfenError::KeystoreLocked.to_string());
@@ -1996,6 +2053,7 @@ impl WorkerState {
             output_dir: output_dir.clone(),
             output_dir_canon,
             delete_mode,
+            compress,
             pending: HashMap::new(),
             recently_processed: HashMap::new(),
         };
@@ -2042,7 +2100,8 @@ impl WorkerState {
                             if m.is_file() {
                                 Some(capture_watch_file_snapshot(&m))
                             } else if m.is_dir() {
-                                capture_watch_dir_snapshot(&p).map(|(s, _)| s)
+                                capture_watch_dir_snapshot(&p, Some(&self.cancel_flag))
+                                    .map(|(s, _)| s)
                             } else {
                                 None
                             }
@@ -2222,13 +2281,20 @@ impl WorkerState {
                 };
 
                 if meta.is_file() {
+                    // In recursive watch mode, defer promoting a descendant file while any
+                    // ancestor directory is still pending so the parent directory is encrypted
+                    // as a single 3-layer vault rather than racing child files ahead of it.
+                    let has_pending_ancestor = path
+                        .ancestors()
+                        .skip(1)
+                        .any(|anc| anc != active.watch_dir && active.pending.contains_key(anc));
                     let current_snapshot = capture_watch_file_snapshot(&meta);
                     let unlocked = is_file_unlocked_for_read(path);
                     let unchanged = item.last_snapshot.as_ref() == Some(&current_snapshot);
 
                     if unlocked && unchanged {
                         let next_stable = item.stable_checks.saturating_add(1);
-                        if next_stable >= WATCH_REQUIRED_STABLE_CHECKS {
+                        if next_stable >= WATCH_REQUIRED_STABLE_CHECKS && !has_pending_ancestor {
                             ready_items.push((
                                 path.clone(),
                                 FileFingerprint {
@@ -2241,7 +2307,7 @@ impl WorkerState {
                             defer_updates.push((
                                 path.clone(),
                                 Some(current_snapshot),
-                                next_stable,
+                                next_stable.min(WATCH_REQUIRED_STABLE_CHECKS),
                                 false,
                             ));
                         }
@@ -2252,7 +2318,7 @@ impl WorkerState {
                         defer_updates.push((path.clone(), Some(current_snapshot), 0, true));
                     }
                 } else if meta.is_dir() {
-                    match capture_watch_dir_snapshot(path) {
+                    match capture_watch_dir_snapshot(path, Some(&self.cancel_flag)) {
                         Some((current_snapshot, true))
                             if item.last_snapshot.as_ref() == Some(&current_snapshot) =>
                         {
@@ -2350,8 +2416,12 @@ impl WorkerState {
             {
                 break;
             }
-            let (output_dir, delete_mode) = match self.watcher.as_ref() {
-                Some(active) => (active.output_dir.clone(), active.delete_mode),
+            let (output_dir, delete_mode, compress) = match self.watcher.as_ref() {
+                Some(active) => (
+                    active.output_dir.clone(),
+                    active.delete_mode,
+                    active.compress,
+                ),
                 None => return,
             };
 
@@ -2375,7 +2445,7 @@ impl WorkerState {
             let options = EncryptOptions {
                 delete_original: false,
                 delete_mode,
-                compress: false,
+                compress,
                 cancel: Some(Arc::clone(&self.cancel_flag)),
             };
             let result = {
@@ -2388,15 +2458,14 @@ impl WorkerState {
 
             self.emitter.busy(false, "");
 
-            if let Some(active) = self.watcher.as_mut() {
-                pre_fingerprint.processed_at = Instant::now();
-                active
-                    .recently_processed
-                    .insert(path.clone(), pre_fingerprint);
-            }
-
             match result {
                 Ok(enc_res) => {
+                    if let Some(active) = self.watcher.as_mut() {
+                        pre_fingerprint.processed_at = Instant::now();
+                        active
+                            .recently_processed
+                            .insert(path.clone(), pre_fingerprint);
+                    }
                     let msg = format!(
                         "Auto-encrypted '{}' -> {} ({}-layer, {} file(s))",
                         display_name(&path),
@@ -2423,6 +2492,15 @@ impl WorkerState {
                     } else {
                         send_os_notification("ffen — Auto-Encryption Complete", &msg);
                     }
+                }
+                Err(FfenError::Cancelled) => {
+                    self.emitter.log(
+                        LogLevel::Warning,
+                        format!(
+                            "Watch folder encryption cancelled for '{}'",
+                            display_name(&path)
+                        ),
+                    );
                 }
                 Err(e) => {
                     self.emitter.error(format!(

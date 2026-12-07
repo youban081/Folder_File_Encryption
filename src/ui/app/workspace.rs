@@ -473,6 +473,7 @@ impl FfenApp {
 
     fn render_watch_folder_panel(&mut self, ui: &mut egui::Ui) {
         let lang = self.language;
+        let pal = ThemePalette::for_ctx(ui.ctx());
         section_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -484,7 +485,7 @@ impl FfenApp {
                     ))
                     .size(14.5)
                     .strong()
-                    .color(Color32::WHITE),
+                    .color(pal.text_primary),
                 );
                 ui.add_space(6.0);
                 if self.watch_active {
@@ -580,6 +581,7 @@ impl FfenApp {
                                     delete_mode: self.watch_delete_policy.delete_mode(),
                                     recursive: self.watch_recursive,
                                     encrypt_existing: self.watch_encrypt_existing,
+                                    compress: self.compress_vaults,
                                 });
                             }
                         }

@@ -80,7 +80,6 @@ pub fn secure_wipe_path(path: &Path) -> Result<()> {
             let entry = entry?;
             crate::secure_fs::reject_unpreserved_streams(entry.path())?;
             if entry.file_type().is_file() {
-                crate::secure_fs::reject_unpreserved_streams(entry.path())?;
                 crate::secure_fs::require_single_link(&File::open(entry.path())?)?;
             }
         }
@@ -129,25 +128,53 @@ pub(super) fn secure_wipe_regular_file(
         }
     };
     crate::secure_fs::reject_unpreserved_streams(path)?;
-    // Inspect a live handle before changing permissions or overwriting any bytes.
-    let probe = File::open(path)?;
+    // Inspect a live handle (without following symlinks on Unix) before changing permissions
+    // or overwriting any bytes.
+    let mut probe_opts = OpenOptions::new();
+    probe_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        probe_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        probe_opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let probe = probe_opts.open(path)?;
     crate::secure_fs::require_single_link(&probe)?;
-    drop(probe);
-    let len = meta.len();
-    if len > 0 {
-        // Clear read-only attribute if present so overwriting can succeed.
-        let mut perms = meta.permissions();
-        if perms.readonly() {
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            fs::set_permissions(path, perms).map_err(|e| {
-                FfenError::Other(format!(
-                    "보안 삭제 실패 (읽기 전용 해제 불가, 일반 삭제로 전환하지 않음) '{}': {e}",
-                    path.display()
-                ))
-            })?;
-        }
+    let probe_meta = probe.metadata()?;
+    let len = probe_meta.len().max(meta.len());
 
+    // Clear read-only attribute even for 0-byte files (required on Windows before `remove_file`)
+    // and use `probe.set_permissions` (`fchmod` on Unix) so symlinks are never followed.
+    let mut perms = probe_meta.permissions();
+    if perms.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        #[cfg(unix)]
+        let perm_res = {
+            let res = probe.set_permissions(perms);
+            drop(probe);
+            res
+        };
+        #[cfg(not(unix))]
+        let perm_res = {
+            drop(probe);
+            fs::set_permissions(path, perms)
+        };
+        perm_res.map_err(|e| {
+            FfenError::Other(format!(
+                "보안 삭제 실패 (읽기 전용 해제 불가, 일반 삭제로 전환하지 않음) '{}': {e}",
+                path.display()
+            ))
+        })?;
+    } else {
+        drop(probe);
+    }
+
+    if len > 0 {
         let mut options = OpenOptions::new();
         options.write(true);
         #[cfg(unix)]

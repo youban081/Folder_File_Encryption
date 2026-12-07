@@ -8,6 +8,28 @@ impl FfenApp {
         let mut saw_activity = false;
 
         while let Some(event) = self.worker.try_recv() {
+            // While a lock acknowledgement is pending, discard stale session events from before
+            // the lock so they cannot re-unlock the UI or re-open secret modals.
+            if self.lock_pending {
+                match event {
+                    WorkerEvent::Locked => {
+                        self.lock_pending = false;
+                        self.clear_unlocked_session_state();
+                        latest_progress = None;
+                        self.keystore_exists = Keystore::exists(&self.keystore_path);
+                    }
+                    WorkerEvent::Busy { active, label } => {
+                        self.busy = active;
+                        self.busy_label = label;
+                        if !active {
+                            self.progress = None;
+                            latest_progress = None;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             match event {
                 WorkerEvent::KeystoreInitialized {
                     recovery_key,
@@ -28,41 +50,39 @@ impl FfenApp {
                     self.auth.clear_error();
                 }
                 WorkerEvent::Locked => {
-                    self.unlocked = false;
-                    self.clear_vaults();
-                    self.vault_health.clear();
-                    self.pending_vault_delete = None;
-                    self.vault_preview = None;
-                    self.pending_original_delete = None;
-                    self.clear_password_change_inputs();
-                    self.pw_show = false;
-                    self.pw_change_pending = false;
-                    self.pw_change_status = None;
-                    self.rk_rotate_pending = false;
-                    self.rk_rotate_status = None;
-                    self.watch_active = false;
-                    self.active_watch_dir = None;
-                    self.active_watch_output_dir = None;
-                    self.progress = None;
+                    self.clear_unlocked_session_state();
                     latest_progress = None;
                     self.keystore_exists = Keystore::exists(&self.keystore_path);
-                    self.auth.on_locked();
                 }
                 WorkerEvent::VaultList(vaults) => {
-                    self.set_vaults(vaults);
+                    if self.unlocked {
+                        self.set_vaults(vaults);
+                    }
                 }
                 WorkerEvent::VaultInspected {
                     vault_path,
                     inspection,
                 } => {
+                    if !self.unlocked {
+                        continue;
+                    }
                     let selected: HashSet<String> = inspection
                         .entries
                         .iter()
                         .map(|e| e.rel_path.clone())
                         .collect();
+                    let rel_paths_lower: Vec<String> = inspection
+                        .entries
+                        .iter()
+                        .map(|e| e.rel_path.to_lowercase())
+                        .collect();
+                    let total_bytes: u64 =
+                        inspection.entries.iter().map(|e| e.plaintext_size).sum();
                     self.vault_preview = Some(VaultPreviewState {
                         vault_path,
                         inspection,
+                        rel_paths_lower,
+                        total_bytes,
                         selected,
                         search: String::new(),
                     });
@@ -124,23 +144,26 @@ impl FfenApp {
                     self.push_log(LogLevel::Success, msg);
                 }
                 WorkerEvent::PromptDeleteOriginals { paths } => {
-                    if !paths.is_empty() {
+                    if self.unlocked && !paths.is_empty() {
                         match &mut self.pending_original_delete {
                             Some(pending) => {
                                 for p in paths {
                                     if !pending.paths.contains(&p) {
+                                        let is_dir = p.is_dir();
                                         pending.paths.push(p);
+                                        pending.is_dirs.push(is_dir);
                                     }
                                 }
                             }
                             None => {
+                                let is_dirs = paths.iter().map(|p| p.is_dir()).collect();
                                 self.pending_original_delete = Some(PendingOriginalDelete {
                                     paths,
+                                    is_dirs,
                                     step: DeleteOriginalStep::ConfirmDelete,
                                 });
                             }
                         }
-                        saw_activity = true;
                     }
                 }
                 WorkerEvent::DecryptCompleted(res) => {
@@ -186,9 +209,13 @@ impl FfenApp {
                         .to_string(),
                     ));
                 }
-                WorkerEvent::RecoveryKeyRotated { recovery_key } => {
+                WorkerEvent::RecoveryKeyRotated { mut recovery_key } => {
                     self.clear_password_change_inputs();
                     self.rk_rotate_pending = false;
+                    if !self.unlocked {
+                        recovery_key.zeroize();
+                        continue;
+                    }
                     self.rk_rotate_status = Some((
                         true,
                         tr(
@@ -305,10 +332,14 @@ impl FfenApp {
                 TrayAction::QuickLock => {
                     if self.unlocked {
                         self.send_command(WorkerCommand::LockKeystore);
+                    } else {
+                        self.clear_unlocked_session_state();
                     }
                 }
                 TrayAction::Quit => {
                     self.quitting = true;
+                    self.clear_unlocked_session_state();
+                    crate::ui::auth::clear_recovery_clipboard_now();
                     self.worker.shutdown();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -317,13 +348,8 @@ impl FfenApp {
     }
 
     pub(super) fn check_auto_lock(&mut self, ctx: &egui::Context) {
-        let had_input = ctx.input(|i| !i.events.is_empty() || !i.raw.dropped_files.is_empty());
-        if had_input {
-            self.last_activity = Instant::now();
-            return;
-        }
-
-        // Idle locking also cancels active work; background progress is not user activity.
+        // Check idle expiration FIRST so returning from OS sleep or a long-open native file
+        // dialog cannot bypass auto-lock via the focus-regain event.
         if self.unlocked {
             if let Some(limit) = self.auto_lock.duration() {
                 if self.last_activity.elapsed() >= limit {
@@ -342,8 +368,27 @@ impl FfenApp {
                     self.push_log(LogLevel::Warning, msg);
                     self.send_command(WorkerCommand::LockKeystore);
                     self.last_activity = Instant::now();
+                    return;
                 }
             }
+        }
+
+        let had_input = ctx.input(|i| {
+            !i.raw.dropped_files.is_empty()
+                || i.events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::Key { .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::PointerButton { .. }
+                            | egui::Event::PointerMoved(_)
+                            | egui::Event::MouseWheel { .. }
+                            | egui::Event::Touch { .. }
+                    )
+                })
+        });
+        if had_input {
+            self.last_activity = Instant::now();
         }
     }
 

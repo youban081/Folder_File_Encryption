@@ -5,13 +5,14 @@ use super::*;
 impl FfenApp {
     pub(super) fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
         let lang = self.language;
+        let pal = ThemePalette::for_ctx(ui.ctx());
         // 1. General Settings Card
         section_card(ui, |ui| {
             ui.label(
                 RichText::new(tr(lang, "일반 설정", "General Settings", "一般設定"))
                     .size(15.0)
                     .strong()
-                    .color(Color32::WHITE),
+                    .color(pal.text_primary),
             );
             ui.add_space(6.0);
             ui.separator();
@@ -161,7 +162,7 @@ impl FfenApp {
                 ))
                 .size(15.0)
                 .strong()
-                .color(Color32::WHITE),
+                .color(pal.text_primary),
             );
             ui.add_space(4.0);
             ui.label(
@@ -331,7 +332,7 @@ impl FfenApp {
                 ))
                 .size(15.0)
                 .strong()
-                .color(Color32::WHITE),
+                .color(pal.text_primary),
             );
             ui.add_space(4.0);
             ui.label(
@@ -483,7 +484,7 @@ impl FfenApp {
                 ))
                 .size(15.0)
                 .strong()
-                .color(Color32::WHITE),
+                .color(pal.text_primary),
             );
             ui.add_space(4.0);
             ui.label(
@@ -570,6 +571,7 @@ impl FfenApp {
 
     pub(super) fn render_language_tab(&mut self, ui: &mut egui::Ui) {
         let lang = self.language;
+        let pal = ThemePalette::for_ctx(ui.ctx());
 
         section_card(ui, |ui| {
             ui.label(
@@ -581,7 +583,7 @@ impl FfenApp {
                 ))
                 .size(16.0)
                 .strong()
-                .color(Color32::WHITE),
+                .color(pal.text_primary),
             );
             ui.add_space(4.0);
             ui.label(
@@ -618,15 +620,14 @@ impl FfenApp {
             };
 
             let (fill, stroke) = if is_active {
-                (
-                    Color32::from_rgb(16, 44, 48),
-                    Stroke::new(1.5_f32, Color32::from_rgb(45, 212, 191)),
-                )
+                let active_fill = if pal.dark {
+                    Color32::from_rgb(16, 44, 48)
+                } else {
+                    Color32::from_rgb(240, 253, 250)
+                };
+                (active_fill, Stroke::new(1.5_f32, pal.accent))
             } else {
-                (
-                    Color32::from_rgb(22, 27, 37),
-                    Stroke::new(1.0_f32, Color32::from_rgb(42, 50, 66)),
-                )
+                (pal.card_bg, Stroke::new(1.0_f32, pal.card_stroke))
             };
 
             let frame_resp = Frame::new()
@@ -643,7 +644,7 @@ impl FfenApp {
                                     RichText::new(option.native_name())
                                         .size(16.0)
                                         .strong()
-                                        .color(Color32::WHITE),
+                                        .color(pal.text_primary),
                                 );
                                 ui.label(
                                     RichText::new(format!("({title_sub})"))

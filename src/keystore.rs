@@ -1022,7 +1022,7 @@ impl Keystore {
             .revision
             .lock()
             .map_err(|_| FfenError::Keystore("Keystore revision lock poisoned".into()))?;
-        if Some(Sha256::digest(fs::read(&self.path)?).into()) != *revision {
+        if Some(Sha256::digest(read_bounded(&self.path)?).into()) != *revision {
             return Err(FfenError::Keystore(
                 "Keystore changed in another instance; reload before exporting a backup".into(),
             ));
@@ -1100,9 +1100,17 @@ impl Keystore {
             let copy_path =
                 dest.with_file_name(format!("keystore_before_import_{}.ffen.db", Uuid::new_v4()));
             let mut copy = crate::secure_fs::create_private_file(&copy_path)?;
-            copy.write_all(&previous)?;
-            copy.sync_all()?;
-            crate::secure_fs::sync_parent(&copy_path)?;
+            let copy_res = (|| -> Result<()> {
+                copy.write_all(&previous)?;
+                copy.sync_all()?;
+                crate::secure_fs::sync_parent(&copy_path)?;
+                Ok(())
+            })();
+            if let Err(e) = copy_res {
+                drop(copy);
+                let _ = fs::remove_file(&copy_path);
+                return Err(e);
+            }
         }
         atomic_write(dest, &raw_bytes)
     }
@@ -1114,9 +1122,17 @@ impl Keystore {
         parse_envelope(&raw)?;
         let _lock = lock_destination(dest)?;
         let mut file = crate::secure_fs::create_private_file(dest)?;
-        file.write_all(&raw)?;
-        file.sync_all()?;
-        crate::secure_fs::sync_parent(dest)?;
+        let write_res = (|| -> Result<()> {
+            file.write_all(&raw)?;
+            file.sync_all()?;
+            crate::secure_fs::sync_parent(dest)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            drop(file);
+            let _ = fs::remove_file(dest);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -1169,10 +1185,10 @@ impl Keystore {
             .revision
             .lock()
             .map_err(|_| FfenError::Keystore("Keystore revision lock poisoned".into()))?;
-        let current = match fs::read(&self.path) {
+        let current = match read_bounded(&self.path) {
             Ok(raw) => Some(Sha256::digest(raw).into()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
+            Err(FfenError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
         };
         if current != *revision {
             return Err(FfenError::Keystore(
@@ -1508,7 +1524,13 @@ fn lock_destination(path: &Path) -> Result<DestinationLock> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts.open(lock_path)?;
     file.try_lock()
@@ -1598,43 +1620,7 @@ fn decode_hex_vec(s: &str, field: &str) -> Result<Vec<u8>> {
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-
-    let tmp_name = format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("keystore"),
-        Uuid::new_v4()
-    );
-    let tmp_path = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    };
-
-    let write_res = (|| -> Result<()> {
-        let mut file = crate::secure_fs::create_private_file(&tmp_path)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(FfenError::Io(e));
-    }
-
-    crate::secure_fs::sync_parent(path)?;
-
+    crate::secure_fs::atomic_write(path, data)?;
     Ok(())
 }
 

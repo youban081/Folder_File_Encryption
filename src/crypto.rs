@@ -620,7 +620,9 @@ pub fn decrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
     debug_assert!(header_len + 9 <= aad_buf.len());
     aad_buf[..header_len].copy_from_slice(&header_raw[..header_len]);
 
-    let mut ct_buf = Zeroizing::new(vec![0u8; max_ct_len]);
+    // Allocate lazily up to `max_ct_len` so a crafted small file advertising a 64 MiB
+    // chunk_size does not trigger a 64 MiB allocation before chunk 0 authentication.
+    let mut ct_buf = Zeroizing::new(Vec::<u8>::new());
 
     loop {
         let ct_len = u32::from_le_bytes(next_len_bytes) as usize;
@@ -630,6 +632,9 @@ pub fn decrypt_stream<R: Read, W: Write, F: FnMut(u64)>(
             )));
         }
 
+        if ct_buf.len() < ct_len {
+            ct_buf.resize(ct_len, 0);
+        }
         let chunk_slice = &mut ct_buf[..ct_len];
         read_exact_checked(reader, chunk_slice, "chunk ciphertext")?;
 

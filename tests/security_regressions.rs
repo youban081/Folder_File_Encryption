@@ -391,3 +391,128 @@ fn case_collisions_are_rejected_before_cleanup_on_case_sensitive_filesystems() {
     assert!(src.join("A.txt").is_file());
     assert!(src.join("a.txt").is_file());
 }
+
+#[test]
+fn secure_wipe_removes_readonly_zero_byte_file() {
+    let s = Scratch::new();
+    let empty = s.0.join("empty_ro.txt");
+    fs::write(&empty, b"").unwrap();
+    let mut perms = fs::metadata(&empty).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&empty, perms).unwrap();
+    pipeline::secure_wipe_path(&empty).expect("0-byte read-only file should be wiped cleanly");
+    assert!(!empty.exists());
+}
+
+#[test]
+fn gzip_decompression_bomb_is_rejected_during_inspection() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    let s = Scratch::new();
+    let mut ks = s.keys();
+    let (id, key) = ks
+        .generate_key_unsaved(KeyEntryKind::Folder, "AES-256-GCM", "bomb", None, None)
+        .unwrap();
+    ks.save().unwrap();
+
+    // Compress 36 MiB of zeros (exceeds 32 MiB manifest + 1 MiB stream cap) into ~36 KiB.
+    let gz_path = s.0.join("bomb.gz");
+    {
+        let mut enc = GzEncoder::new(fs::File::create(&gz_path).unwrap(), Compression::fast());
+        let zeros = vec![0u8; 1024 * 1024];
+        for _ in 0..36 {
+            enc.write_all(&zeros).unwrap();
+        }
+        enc.finish().unwrap();
+    }
+    let vault = s.0.join("bomb.ffen");
+    crypto::encrypt_file(
+        &gz_path,
+        &vault,
+        &Key256::from_bytes(*key),
+        CipherSuite::Aes256Gcm,
+        LayerKind::FolderContainer,
+        id,
+    )
+    .unwrap();
+    assert!(
+        pipeline::inspect_vault(&vault, &ks).is_err(),
+        "oversized gzip stream must be rejected before unbounded allocation"
+    );
+}
+
+#[test]
+fn delete_vault_with_file_refuses_mismatched_vault_id_and_preserves_target() {
+    use ffen::config::OriginalDeleteMode;
+    use ffen::worker::{WorkerCommand, WorkerEvent, WorkerHandle};
+    use std::time::Duration;
+
+    let s = Scratch::new();
+    let db = s.0.join("keys.db");
+    let src_a = s.0.join("a.txt");
+    let src_b = s.0.join("b.txt");
+    let out = s.0.join("vaults");
+    fs::write(&src_a, b"vault A").unwrap();
+    fs::write(&src_b, b"vault B").unwrap();
+
+    let worker = WorkerHandle::spawn(None);
+    worker
+        .send(WorkerCommand::InitializeKeystore {
+            path: db,
+            master_password: "test-password-123".to_string(),
+        })
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Some(WorkerEvent::KeystoreInitialized { .. }) = worker.try_recv() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    worker
+        .send(WorkerCommand::EncryptPaths {
+            paths: vec![src_a, src_b],
+            output_dir: out,
+            options: EncryptOptions::default(),
+        })
+        .unwrap();
+
+    let mut encrypted = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while encrypted.len() < 2 && std::time::Instant::now() < deadline {
+        if let Some(WorkerEvent::EncryptCompleted(res)) = worker.try_recv() {
+            encrypted.push(res);
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(encrypted.len(), 2);
+
+    // Attempt to delete vault A's record while passing vault B's path: must be refused!
+    worker
+        .send(WorkerCommand::DeleteVaultWithFile {
+            vault_id: encrypted[0].vault_id,
+            vault_path: Some(encrypted[1].vault_path.clone()),
+            delete_file_mode: Some(OriginalDeleteMode::Permanent),
+        })
+        .unwrap();
+
+    let mut saw_error = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Some(WorkerEvent::Error(msg)) = worker.try_recv() {
+            if msg.contains("vault ID mismatch") {
+                saw_error = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_error, "mismatched vault_path must emit an error");
+    assert!(
+        encrypted[1].vault_path.is_file(),
+        "unrelated vault B file must not be deleted"
+    );
+    worker.shutdown();
+}

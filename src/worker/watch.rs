@@ -37,6 +37,7 @@ pub(super) struct ActiveWatcher {
     pub(super) output_dir: PathBuf,
     pub(super) output_dir_canon: Option<PathBuf>,
     pub(super) delete_mode: Option<OriginalDeleteMode>,
+    pub(super) compress: bool,
     pub(super) pending: HashMap<PathBuf, PendingWatchItem>,
     pub(super) recently_processed: HashMap<PathBuf, FileFingerprint>,
 }
@@ -141,13 +142,20 @@ pub(super) fn capture_watch_file_snapshot(meta: &fs::Metadata) -> WatchStability
 /// Captures a deterministic recursive snapshot of a watched directory without following symlinks.
 /// Returns `Some((snapshot, all_files_ready))`, where `all_files_ready` is `false` if any file
 /// inside is still locked by another process or has an in-progress temporary extension.
-pub(super) fn capture_watch_dir_snapshot(dir: &Path) -> Option<(WatchStabilitySnapshot, bool)> {
+/// Aborts early and returns `None` when `cancel` is signalled.
+pub(super) fn capture_watch_dir_snapshot(
+    dir: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Option<(WatchStabilitySnapshot, bool)> {
     let mut hasher = Sha256::new();
     let mut entry_count: usize = 0;
     let mut total_bytes: u64 = 0;
     let mut all_ready = true;
 
     for entry in walkdir::WalkDir::new(dir).sort_by_file_name() {
+        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return None;
+        }
         let entry = entry.ok()?;
         let entry_path = entry.path();
         let rel = entry_path.strip_prefix(dir).ok()?;

@@ -22,7 +22,7 @@ use crate::error::{FfenError, Result};
 use crate::keystore::KdfParams;
 use crate::pipeline::{
     attach_output_path_context, create_output_dir, create_private_file,
-    ensure_sufficient_disk_space, TempDirGuard,
+    ensure_sufficient_disk_space, TempDirGuard, MAX_VAULT_BYTES,
 };
 
 /// File extension for standalone passphrase-encrypted vaults.
@@ -76,6 +76,11 @@ pub fn encrypt_standalone_file(
             src_file.display()
         )));
     }
+    if src_meta.len() > MAX_VAULT_BYTES {
+        return Err(FfenError::InvalidFormat(format!(
+            "Source file exceeds maximum supported size ({MAX_VAULT_BYTES} bytes)"
+        )));
+    }
     if output_path.exists() {
         return Err(FfenError::Io(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -105,10 +110,10 @@ pub fn encrypt_standalone_file(
     let tmp_path = workspace.path().join("encrypted.ffenp");
 
     {
-        let mut reader = BufReader::new(File::open(src_file)?);
+        let mut reader = BufReader::with_capacity(256 * 1024, File::open(src_file)?);
         let tmp_file = create_private_file(&tmp_path)
             .map_err(|e| attach_output_path_context(FfenError::Io(e), &tmp_path))?;
-        let mut writer = BufWriter::new(tmp_file);
+        let mut writer = BufWriter::with_capacity(256 * 1024, tmp_file);
 
         writer.write_all(STANDALONE_MAGIC)?;
         writer.write_all(&kdf_params.m_cost.to_le_bytes())?;
@@ -132,6 +137,22 @@ pub fn encrypt_standalone_file(
     }
 
     check_cancel_ref(cancel)?;
+    // Verify the written standalone vault stream before publishing.
+    {
+        let verify_file = File::open(&tmp_path)?;
+        let mut vreader = BufReader::with_capacity(256 * 1024, verify_file);
+        let mut hdr = [0u8; 6 + 12 + STANDALONE_SALT_LEN];
+        vreader.read_exact(&mut hdr)?;
+        crypto::decrypt_stream_with_cancel(
+            &mut vreader,
+            &mut std::io::sink(),
+            &key,
+            |_| {},
+            cancel,
+        )?;
+    }
+
+    check_cancel_ref(cancel)?;
     crate::secure_fs::publish_new(&tmp_path, output_path)
         .map_err(|e| attach_output_path_context(FfenError::Io(e), output_path))?;
     Ok(output_path.to_path_buf())
@@ -149,6 +170,7 @@ pub fn decrypt_standalone_file(
     if passphrase.is_empty() {
         return Err(FfenError::AuthenticationFailed);
     }
+    crate::secure_fs::reject_links(vault_path)?;
     if output_path.exists() {
         return Err(FfenError::Io(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -166,7 +188,7 @@ pub fn decrypt_standalone_file(
     if let Ok(meta) = vault_file.metadata() {
         ensure_sufficient_disk_space(parent, meta.len(), "output directory")?;
     }
-    let mut reader = BufReader::new(vault_file);
+    let mut reader = BufReader::with_capacity(256 * 1024, vault_file);
     let mut magic = [0u8; 6];
     reader
         .read_exact(&mut magic)
@@ -203,7 +225,7 @@ pub fn decrypt_standalone_file(
     {
         let tmp_file = create_private_file(&tmp_path)
             .map_err(|e| attach_output_path_context(FfenError::Io(e), &tmp_path))?;
-        let mut writer = BufWriter::new(tmp_file);
+        let mut writer = BufWriter::with_capacity(256 * 1024, tmp_file);
         crypto::decrypt_stream_with_cancel(&mut reader, &mut writer, &key, |_| {}, cancel)?;
         writer.flush()?;
         writer.get_ref().sync_all()?;

@@ -18,7 +18,10 @@ pub enum TrayAction {
 
 /// Wrapper around `tray_icon::TrayIcon` and its event channel.
 pub struct SystemTray {
-    _tray_icon: TrayIcon,
+    tray_icon: TrayIcon,
+    show_item: MenuItem,
+    lock_item: MenuItem,
+    quit_item: MenuItem,
     rx: Receiver<TrayAction>,
 }
 
@@ -127,9 +130,22 @@ impl SystemTray {
         }));
 
         Ok(Self {
-            _tray_icon: tray_icon,
+            tray_icon,
+            show_item,
+            lock_item,
+            quit_item,
             rx,
         })
+    }
+
+    /// Updates tray menu item labels and icon tooltip when the user switches UI language.
+    pub fn set_language(&self, lang: Language) {
+        self.show_item
+            .set_text(tr(lang, "창 열기", "Show Window", "ウィンドウを表示"));
+        self.lock_item
+            .set_text(tr(lang, "빠른 잠금", "Quick Lock", "クイックロック"));
+        self.quit_item.set_text(tr(lang, "종료", "Quit", "終了"));
+        let _ = self.tray_icon.set_tooltip(Some(app_window_title(lang)));
     }
 
     /// Drains pending tray menu and tray icon events without blocking.

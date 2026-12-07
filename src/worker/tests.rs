@@ -1002,6 +1002,7 @@ fn worker_auto_backup_rotate_rk_delete_vault_with_file_and_watch_existing() {
             delete_mode: Some(OriginalDeleteMode::SecureWipe),
             recursive: false,
             encrypt_existing: true,
+            compress: false,
         })
         .expect("send StartWatchFolderWithOptions");
 
@@ -1080,6 +1081,7 @@ fn watch_folder_waits_for_folder_stability_before_encrypting() {
             delete_mode: Some(OriginalDeleteMode::Permanent),
             recursive: false,
             encrypt_existing: false,
+            compress: false,
         })
         .expect("send StartWatchFolderWithOptions");
     wait_for_event(&worker, Duration::from_secs(5), |e| {

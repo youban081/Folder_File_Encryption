@@ -1,17 +1,14 @@
 //! Persistent application settings stored as JSON.
 
-use std::fs;
-#[cfg(unix)]
-use std::fs::File;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
-use crate::error::{FfenError, Result};
+use crate::error::Result;
 
 /// UI display language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -345,18 +342,35 @@ impl AppConfig {
     /// alongside `path` before falling back to `Self::default()` so subsequent `save()`
     /// calls do not silently destroy user settings.
     pub fn load(path: &Path) -> Self {
-        let Ok(contents) = fs::read_to_string(path) else {
+        const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+        if crate::secure_fs::reject_links(path).is_err() {
+            return Self::default();
+        }
+        let Ok(file) = File::open(path) else {
+            return Self::default();
+        };
+        let Ok(meta) = file.metadata() else {
+            return Self::default();
+        };
+        if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+            return Self::default();
+        }
+        let mut raw = Vec::new();
+        if std::io::Read::take(file, MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut raw)
+            .is_err()
+            || raw.len() as u64 > MAX_CONFIG_BYTES
+        {
+            return Self::default();
+        }
+        let Ok(contents) = String::from_utf8(raw.clone()) else {
+            backup_corrupt_config(path, &raw);
             return Self::default();
         };
         match serde_json::from_str(&contents) {
             Ok(cfg) => cfg,
             Err(_) => {
-                let mut backup = path.as_os_str().to_os_string();
-                backup.push(".corrupt");
-                let backup_path = PathBuf::from(backup);
-                if !backup_path.exists() {
-                    let _ = fs::copy(path, &backup_path);
-                }
+                backup_corrupt_config(path, &raw);
                 Self::default()
             }
         }
@@ -365,68 +379,33 @@ impl AppConfig {
     /// Persists configuration to `path` atomically via a temporary file and rename.
     pub fn save(&self, path: &Path) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(self)?;
-        atomic_write(path, &bytes)
+        crate::secure_fs::atomic_write(path, &bytes)?;
+        Ok(())
     }
 }
 
-fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+fn backup_corrupt_config(path: &Path, raw: &[u8]) {
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".corrupt");
+    let backup_path = PathBuf::from(backup);
+    if !backup_path.exists() && crate::secure_fs::reject_links(&backup_path).is_ok() {
+        let res = (|| -> std::io::Result<()> {
+            let mut f = crate::secure_fs::create_private_file(&backup_path)?;
+            f.write_all(raw)?;
+            f.sync_all()?;
+            crate::secure_fs::sync_parent(&backup_path)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&backup_path);
         }
     }
-
-    let tmp_name = format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config"),
-        Uuid::new_v4()
-    );
-    let tmp_path = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    };
-
-    let write_res = (|| -> Result<()> {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(FfenError::Io(e));
-    }
-
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     struct TempDirGuard(PathBuf);
 

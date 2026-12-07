@@ -345,55 +345,40 @@ pub fn encrypt_single_file(
         "Encrypted folder container",
     );
 
-    // Integrity verification: AEAD + SHA-256 verification of the temp .ffen file before publishing.
+    // Integrity verification: full deep AEAD + SHA-256 + inner-key verification before saving
+    // keystore and publishing. (Avoids reading the outer vault twice.)
     if let Err(e) = check_cancelled(&options.cancel) {
         keystore.remove_records_unsaved(&created_ids);
         return Err(e);
     }
     emit_progress(&progress, "verify", 0, 1, "Verifying vault integrity");
 
-    if let Err(e) = verify_encrypted_vault(
-        tmp_vault.path(),
-        &dek_key,
-        folder_id,
-        &folder_stats,
-        options.cancel.as_deref(),
-    ) {
-        keystore.remove_records_unsaved(&created_ids);
-        return Err(e);
-    }
-
-    emit_progress(&progress, "verify", 1, 1, "Vault integrity verified");
-
-    // Check cancellation before updating keystore and publishing.
-    if let Err(e) = check_cancelled(&options.cancel) {
-        keystore.remove_records_unsaved(&created_ids);
-        return Err(e);
-    }
-
     // Update Keystore records in a single batch and persist durably before publishing & deleting original.
-    keystore.update_record_unsaved(
-        file_id,
-        hex::encode(&file_stats.header.base_nonce),
-        file_sha256_hex,
-        None,
-        Vec::new(),
-    )?;
-    keystore.update_record_unsaved(
-        folder_id,
-        hex::encode(&folder_stats.header.base_nonce),
-        hex::encode(folder_stats.plaintext_sha256),
-        Some(vault_path.to_string_lossy().into_owned()),
-        vec![file_id],
-    )?;
-    if let Err(e) = verify_vault_deep(tmp_vault.path(), keystore, options.cancel.clone()) {
+    let commit_res: Result<()> = (|| {
+        keystore.update_record_unsaved(
+            file_id,
+            hex::encode(&file_stats.header.base_nonce),
+            file_sha256_hex,
+            None,
+            Vec::new(),
+        )?;
+        keystore.update_record_unsaved(
+            folder_id,
+            hex::encode(&folder_stats.header.base_nonce),
+            hex::encode(folder_stats.plaintext_sha256),
+            Some(vault_path.to_string_lossy().into_owned()),
+            vec![file_id],
+        )?;
+        verify_vault_deep(tmp_vault.path(), keystore, options.cancel.clone())?;
+        check_cancelled(&options.cancel)?;
+        keystore.save()?;
+        Ok(())
+    })();
+    if let Err(e) = commit_res {
         keystore.remove_records_unsaved(&created_ids);
         return Err(e);
     }
-    if let Err(e) = keystore.save() {
-        keystore.remove_records_unsaved(&created_ids);
-        return Err(e);
-    }
+    emit_progress(&progress, "verify", 1, 1, "Vault integrity verified");
     keystore.verify_persisted()?;
 
     if let Err(e) = crate::secure_fs::publish_new(tmp_vault.path(), &vault_path) {
@@ -403,7 +388,8 @@ pub fn encrypt_single_file(
     tmp_vault.disarm();
 
     // ONLY after 100% AEAD + SHA-256 verification, Keystore save, and atomic vault publish succeed,
-    // delete original if requested.
+    // delete original if requested. Deletion errors are surfaced as warnings so the already
+    // published vault is still registered and backed up.
     let (original_deleted, original_delete_warning) =
         if let Some(mode) = options.effective_delete_mode() {
             match verify_single_file_unchanged(
@@ -412,10 +398,16 @@ pub fn encrypt_single_file(
                 file_stats.plaintext_bytes,
                 options.cancel.as_deref(),
             ) {
-                Ok(()) => {
-                    delete_original_path(src, mode)?;
-                    (true, None)
-                }
+                Ok(()) => match delete_original_path(src, mode) {
+                    Ok(()) => (true, None),
+                    Err(e) => (
+                        false,
+                        Some(format!(
+                            "Vault published, but failed to delete original '{}': {e}",
+                            src.display()
+                        )),
+                    ),
+                },
                 Err(warning) => (false, Some(warning)),
             }
         } else {
@@ -497,7 +489,8 @@ pub fn encrypt_folder(
         }
         if ft.is_file() {
             crate::secure_fs::reject_unpreserved_streams(entry_path)?;
-            portable_paths.insert(&normalize_relative_path(rel)?, true)?;
+            let rel_norm = normalize_relative_path(rel)?;
+            portable_paths.insert(&rel_norm, true)?;
             let meta = entry.metadata()?;
             initial_snapshot.insert(
                 rel.to_path_buf(),
@@ -507,14 +500,13 @@ pub fn encrypt_folder(
                     sha256: hash_file_with_cancel(entry_path, options.cancel.as_deref())?,
                 },
             );
-            let rel_norm = normalize_relative_path(rel)?;
             let file_name = extract_utf8_file_name(entry_path)?;
             discovered_files.push((entry_path.to_path_buf(), rel_norm, file_name));
         } else if ft.is_dir() {
             crate::secure_fs::reject_unpreserved_streams(entry_path)?;
-            portable_paths.insert(&normalize_relative_path(rel)?, false)?;
-            initial_snapshot.insert(rel.to_path_buf(), DirEntrySnapshot::Dir);
             let rel_norm = normalize_relative_path(rel)?;
+            portable_paths.insert(&rel_norm, false)?;
+            initial_snapshot.insert(rel.to_path_buf(), DirEntrySnapshot::Dir);
             candidate_dirs.push((entry_path.to_path_buf(), rel_norm));
         } else {
             return Err(FfenError::InvalidPath(format!(
@@ -807,9 +799,15 @@ pub fn encrypt_folder(
     let mut file_ids = Vec::with_capacity(encrypted_files.len());
 
     for item in &encrypted_files {
-        total_plaintext_bytes = total_plaintext_bytes
-            .checked_add(item.plaintext_bytes)
-            .ok_or_else(|| FfenError::Other("Total plaintext byte count overflow".to_string()))?;
+        total_plaintext_bytes = match total_plaintext_bytes.checked_add(item.plaintext_bytes) {
+            Some(v) => v,
+            None => {
+                keystore.remove_records_unsaved(&generated_ids);
+                return Err(FfenError::Other(
+                    "Total plaintext byte count overflow".to_string(),
+                ));
+            }
+        };
         manifest_entries.push(ManifestFileEntry {
             entry_id: item.file_id,
             enc_filename: item.enc_filename.clone(),
@@ -840,7 +838,10 @@ pub fn encrypt_folder(
         empty_dirs,
     };
 
-    check_cancelled(&options.cancel)?;
+    if let Err(e) = check_cancelled(&options.cancel) {
+        keystore.remove_records_unsaved(&generated_ids);
+        return Err(e);
+    }
 
     let inner_vault_filename = format!("{folder_id}.ffen");
     let inner_vault_path = outer_dir.join(&inner_vault_filename);
@@ -942,68 +943,52 @@ pub fn encrypt_folder(
 
     emit_progress(&progress, "layer3_outer", 1, 1, "Encrypted outer wrapper");
 
-    // Step 6: Integrity verification of the temp .ffen file before publishing.
+    // Step 6 & 7: Full deep AEAD + SHA-256 + inner-key verification, then persist Keystore
+    // records in a single batch before publishing & deleting original.
     if let Err(e) = check_cancelled(&options.cancel) {
         keystore.remove_records_unsaved(&generated_ids);
         return Err(e);
     }
     emit_progress(&progress, "verify", 0, 1, "Verifying vault integrity");
 
-    if let Err(e) = verify_encrypted_vault(
-        tmp_vault.path(),
-        &dek_outer_key,
-        outer_id,
-        &outer_stats,
-        options.cancel.as_deref(),
-    ) {
-        keystore.remove_records_unsaved(&generated_ids);
-        return Err(e);
-    }
-
-    emit_progress(&progress, "verify", 1, 1, "Vault integrity verified");
-
-    // Check cancellation before updating keystore and publishing.
-    if let Err(e) = check_cancelled(&options.cancel) {
-        keystore.remove_records_unsaved(&generated_ids);
-        return Err(e);
-    }
-
-    // Step 7: Update all Keystore records in a single batch and persist durably before publishing & deleting original.
     let file_count = encrypted_files.len();
-    for item in encrypted_files {
+    let commit_res: Result<()> = (|| {
+        for item in encrypted_files {
+            keystore.update_record_unsaved(
+                item.file_id,
+                item.nonce_hex,
+                item.plaintext_sha256_hex,
+                None,
+                Vec::new(),
+            )?;
+        }
+
         keystore.update_record_unsaved(
-            item.file_id,
-            item.nonce_hex,
-            item.plaintext_sha256_hex,
+            folder_id,
+            hex::encode(&folder_stats.header.base_nonce),
+            hex::encode(folder_stats.plaintext_sha256),
             None,
-            Vec::new(),
+            file_ids,
         )?;
-    }
 
-    keystore.update_record_unsaved(
-        folder_id,
-        hex::encode(&folder_stats.header.base_nonce),
-        hex::encode(folder_stats.plaintext_sha256),
-        None,
-        file_ids,
-    )?;
+        keystore.update_record_unsaved(
+            outer_id,
+            hex::encode(&outer_stats.header.base_nonce),
+            hex::encode(outer_stats.plaintext_sha256),
+            Some(vault_path.to_string_lossy().into_owned()),
+            vec![folder_id],
+        )?;
 
-    keystore.update_record_unsaved(
-        outer_id,
-        hex::encode(&outer_stats.header.base_nonce),
-        hex::encode(outer_stats.plaintext_sha256),
-        Some(vault_path.to_string_lossy().into_owned()),
-        vec![folder_id],
-    )?;
-
-    if let Err(e) = verify_vault_deep(tmp_vault.path(), keystore, options.cancel.clone()) {
+        verify_vault_deep(tmp_vault.path(), keystore, options.cancel.clone())?;
+        check_cancelled(&options.cancel)?;
+        keystore.save()?;
+        Ok(())
+    })();
+    if let Err(e) = commit_res {
         keystore.remove_records_unsaved(&generated_ids);
         return Err(e);
     }
-    if let Err(e) = keystore.save() {
-        keystore.remove_records_unsaved(&generated_ids);
-        return Err(e);
-    }
+    emit_progress(&progress, "verify", 1, 1, "Vault integrity verified");
     keystore.verify_persisted()?;
 
     if let Err(e) = crate::secure_fs::publish_new(tmp_vault.path(), &vault_path) {
@@ -1013,14 +998,21 @@ pub fn encrypt_folder(
     tmp_vault.disarm();
 
     // Step 8: ONLY after 100% AEAD + SHA-256 verification, Keystore save, and atomic vault publish succeed,
-    // delete original if requested.
+    // delete original if requested. Deletion errors are surfaced as warnings so the already
+    // published vault is still registered and backed up.
     let (original_deleted, original_delete_warning) =
         if let Some(mode) = options.effective_delete_mode() {
             match verify_folder_unchanged(src, &initial_snapshot, options.cancel.as_deref()) {
-                Ok(()) => {
-                    delete_original_path(src, mode)?;
-                    (true, None)
-                }
+                Ok(()) => match delete_original_path(src, mode) {
+                    Ok(()) => (true, None),
+                    Err(e) => (
+                        false,
+                        Some(format!(
+                            "Vault published, but failed to delete original '{}': {e}",
+                            src.display()
+                        )),
+                    ),
+                },
                 Err(warning) => (false, Some(warning)),
             }
         } else {

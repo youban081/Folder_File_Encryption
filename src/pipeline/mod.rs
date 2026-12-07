@@ -352,34 +352,6 @@ fn emit_progress(
     }
 }
 
-fn verify_encrypted_vault(
-    vault_path: &Path,
-    key: &Key256,
-    expected_id: Uuid,
-    enc_stats: &crypto::EncryptStats,
-    cancel: Option<&AtomicBool>,
-) -> Result<()> {
-    let verify_stats = crypto::verify_file_with_cancel(vault_path, key, cancel)?;
-    if verify_stats.header.entry_id != expected_id {
-        return Err(FfenError::IntegrityCheckFailed(format!(
-            "Verified vault ID mismatch: expected {expected_id}, got {}",
-            verify_stats.header.entry_id
-        )));
-    }
-    if verify_stats.plaintext_sha256 != enc_stats.plaintext_sha256 {
-        return Err(FfenError::IntegrityCheckFailed(
-            "Verified vault plaintext SHA-256 does not match encryption digest".to_string(),
-        ));
-    }
-    if verify_stats.plaintext_bytes != enc_stats.plaintext_bytes {
-        return Err(FfenError::IntegrityCheckFailed(format!(
-            "Verified vault plaintext size mismatch: expected {}, got {}",
-            enc_stats.plaintext_bytes, verify_stats.plaintext_bytes
-        )));
-    }
-    Ok(())
-}
-
 struct ProgressThrottle {
     start: Instant,
     last_emit_ms: AtomicU64,

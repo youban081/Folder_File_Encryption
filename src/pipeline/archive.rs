@@ -196,8 +196,19 @@ pub(super) fn pack_and_encrypt_tar<M: Serialize>(
                     }
                     match item {
                         TarInput::Disk(disk_path, tar_name) => {
+                            let mut f = File::open(disk_path).map_err(|e| {
+                                FfenError::Archive(format!(
+                                    "Failed to open '{tar_name}' for tar: {e}"
+                                ))
+                            })?;
+                            let size = f.metadata()?.len();
+                            let mut entry_header = tar::Header::new_gnu();
+                            entry_header.set_size(size);
+                            entry_header.set_mode(0o644);
+                            entry_header.set_entry_type(tar::EntryType::Regular);
+                            entry_header.set_cksum();
                             builder
-                                .append_path_with_name(disk_path, tar_name)
+                                .append_data(&mut entry_header, tar_name, &mut f)
                                 .map_err(|e| {
                                     FfenError::Archive(format!(
                                         "Failed to append '{tar_name}' to tar: {e}"
@@ -393,20 +404,58 @@ pub(super) fn decrypt_and_read_manifest_only(
     }
 }
 
+/// Wrapper that hard-caps total bytes read from a stream (e.g., `GzDecoder`) to defend
+/// against decompression bombs and oversized TAR PAX/GNU extended headers.
+struct BoundedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, max_bytes: u64) -> Self {
+        Self {
+            inner,
+            remaining: max_bytes,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let max_read = (buf.len() as u64).min(self.remaining.saturating_add(1)) as usize;
+        let n = self.inner.read(&mut buf[..max_read])?;
+        if n as u64 > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Decompressed archive stream exceeds maximum allowed size",
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
 fn read_single_tar_entry<R: io::BufRead>(
     reader: &mut R,
     target_name: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>> {
+    // Manifest must be the first entry; bound total decompressed bytes so crafted PAX/GNU
+    // extended headers or gzip bombs cannot allocate unbounded memory.
+    let manifest_stream_cap = MAX_MANIFEST_BYTES.saturating_add(1024 * 1024);
     let is_gzip = reader
         .fill_buf()
         .map(|b| b.len() >= 2 && b[0] == 0x1f && b[1] == 0x8b)
         .unwrap_or(false);
     if is_gzip {
-        let mut gz = flate2::read::GzDecoder::new(reader);
+        let mut gz = BoundedReader::new(flate2::read::GzDecoder::new(reader), manifest_stream_cap);
         read_single_tar_entry_raw(&mut gz, target_name, cancel)
     } else {
-        read_single_tar_entry_raw(reader, target_name, cancel)
+        let mut bounded = BoundedReader::new(reader, manifest_stream_cap);
+        read_single_tar_entry_raw(&mut bounded, target_name, cancel)
     }
 }
 
@@ -465,15 +514,20 @@ fn unpack_tar_flat_buf_reader<R: io::BufRead>(
     only_names: Option<&HashSet<String>>,
     cancel: Option<&AtomicBool>,
 ) -> Result<HashMap<String, Vec<u8>>> {
+    // Allow logical vault bytes plus TAR header overhead (512 bytes per entry + 64 MiB slack).
+    let archive_stream_cap = MAX_VAULT_BYTES
+        .saturating_add((MAX_ARCHIVE_ENTRIES as u64).saturating_mul(1024))
+        .saturating_add(64 * 1024 * 1024);
     let is_gzip = reader
         .fill_buf()
         .map(|b| b.len() >= 2 && b[0] == 0x1f && b[1] == 0x8b)
         .unwrap_or(false);
     if is_gzip {
-        let mut gz = flate2::read::GzDecoder::new(reader);
+        let mut gz = BoundedReader::new(flate2::read::GzDecoder::new(reader), archive_stream_cap);
         unpack_tar_flat_reader_inner(&mut gz, dst_dir, allow_inmem, only_names, cancel)
     } else {
-        unpack_tar_flat_reader_inner(reader, dst_dir, allow_inmem, only_names, cancel)
+        let mut bounded = BoundedReader::new(reader, archive_stream_cap);
+        unpack_tar_flat_reader_inner(&mut bounded, dst_dir, allow_inmem, only_names, cancel)
     }
 }
 
@@ -503,6 +557,8 @@ fn unpack_tar_flat_reader_inner<R: Read>(
     let mut entry_count: usize = 0;
     let mut inmem_used: u64 = 0;
     let mut total_unpacked: u64 = 0;
+    // Query available disk space at most once per archive and track remaining budget in memory.
+    let mut remaining_disk_budget: Option<u64> = None;
 
     for entry_res in archive
         .entries()
@@ -569,11 +625,16 @@ fn unpack_tar_flat_reader_inner<R: Read>(
             in_memory.insert(name_owned, buf);
         } else {
             let out_path = dst_dir.join(name);
-            ensure_sufficient_disk_space(
-                dst_dir,
-                entry_size.saturating_add(1024 * 1024),
-                "archive workspace",
-            )?;
+            let needed = entry_size.saturating_add(1024 * 1024);
+            if remaining_disk_budget.is_none() {
+                remaining_disk_budget = crate::secure_fs::available_disk_space(dst_dir);
+            }
+            if let Some(avail) = remaining_disk_budget {
+                if avail < needed {
+                    ensure_sufficient_disk_space(dst_dir, needed, "archive workspace")?;
+                }
+                remaining_disk_budget = Some(avail.saturating_sub(entry_size));
+            }
             let mut out_file = create_private_file(&out_path)?;
             loop {
                 if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {

@@ -41,23 +41,47 @@ pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn sync_regular_file(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?
+            .sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?
+            .sync_all()
+    }
+}
+
 pub(crate) fn sync_tree(path: &Path) -> io::Result<()> {
     use rayon::prelude::*;
-    if path.is_dir() {
+    let root_meta = fs::symlink_metadata(path)?;
+    if root_meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing to sync symlink",
+        ));
+    }
+    if root_meta.is_dir() {
         // Bridge the iterator rather than collecting every path in memory.
         walkdir::WalkDir::new(path)
             .into_iter()
             .par_bridge()
             .try_for_each(|entry| {
                 let entry = entry.map_err(io::Error::other)?;
-                if entry.file_type().is_dir() {
+                let ft = entry.file_type();
+                if ft.is_dir() || ft.is_symlink() {
                     Ok(())
                 } else {
-                    fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(entry.path())?
-                        .sync_all()
+                    sync_regular_file(entry.path())
                 }
             })?;
         // Directory entries become durable only after all file flushes complete.
@@ -65,15 +89,16 @@ pub(crate) fn sync_tree(path: &Path) -> io::Result<()> {
         for entry in walkdir::WalkDir::new(path).contents_first(true) {
             let entry = entry.map_err(io::Error::other)?;
             if entry.file_type().is_dir() {
-                fs::File::open(entry.path())?.sync_all()?;
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(entry.path())?
+                    .sync_all()?;
             }
         }
     } else {
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)?
-            .sync_all()?;
+        sync_regular_file(path)?;
     }
     Ok(())
 }
@@ -116,12 +141,8 @@ pub(crate) fn require_single_link(file: &fs::File) -> io::Result<()> {
 fn user_tag() -> String {
     #[cfg(unix)]
     {
-        // SAFETY: POSIX `geteuid(2)` symbol from libc with exact C ABI signature.
-        unsafe extern "C" {
-            fn geteuid() -> u32;
-        }
-        // SAFETY: geteuid takes no arguments and has no preconditions.
-        unsafe { geteuid() }.to_string()
+        // SAFETY: POSIX `geteuid(2)` takes no arguments and has no preconditions.
+        unsafe { libc::geteuid() }.to_string()
     }
     #[cfg(not(unix))]
     {
@@ -132,9 +153,20 @@ fn user_tag() -> String {
 /// Returns the available disk space in bytes for the filesystem containing `path`
 /// (walking up to the nearest existing ancestor directory), or `None` if unavailable.
 pub(crate) fn available_disk_space(path: &Path) -> Option<u64> {
-    let existing = path.ancestors().find(|p| p.exists())?;
+    let existing = path
+        .ancestors()
+        .find(|p| !p.as_os_str().is_empty() && p.exists())
+        .or_else(|| {
+            let dot = Path::new(".");
+            dot.exists().then_some(dot)
+        })?;
     let probe = if existing.is_file() {
-        existing.parent().unwrap_or(existing)
+        let parent = existing.parent().unwrap_or(existing);
+        if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        }
     } else {
         existing
     };
@@ -145,18 +177,21 @@ pub(crate) fn available_disk_space(path: &Path) -> Option<u64> {
     }
     #[cfg(unix)]
     {
-        // Use POSIX `df -Pk` to avoid architecture-specific `struct statvfs` ABI layouts.
-        let output = std::process::Command::new("df")
-            .arg("-Pk")
-            .arg("--")
-            .arg(probe)
-            .output()
-            .ok()?;
-        if !output.status.success() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `libc::statvfs` is a POD C struct that is valid when zero-initialized.
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_path` is NUL-terminated and `stat` is a valid writable struct.
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
             return None;
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_df_pk_available_bytes(&stdout)
+        let block_size = if stat.f_frsize > 0 {
+            stat.f_frsize as u64
+        } else {
+            stat.f_bsize as u64
+        };
+        (stat.f_bavail as u64).checked_mul(block_size)
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -165,34 +200,63 @@ pub(crate) fn available_disk_space(path: &Path) -> Option<u64> {
     }
 }
 
-/// Parses available bytes from POSIX `df -Pk` output, handling mount points and
-/// filesystem names that contain spaces by anchoring on the `Capacity%` column.
-#[cfg_attr(not(unix), allow(dead_code))]
-fn parse_df_pk_available_bytes(stdout: &str) -> Option<u64> {
-    let data_line = stdout.lines().nth(1)?;
-    let cols: Vec<&str> = data_line.split_whitespace().collect();
-    // POSIX `df -Pk` columns: Filesystem 1024-blocks Used Available Capacity Mounted-on
-    // Locate the Capacity column (e.g. "42%" or "100%") whose preceding 3 columns are u64s.
-    for idx in (3..cols.len()).rev() {
-        let cap = cols[idx];
-        let is_capacity = cap
-            .strip_suffix('%')
-            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-            || cap == "-";
-        if is_capacity
-            && cols[idx - 3].parse::<u64>().is_ok()
-            && cols[idx - 2].parse::<u64>().is_ok()
-        {
-            if let Ok(avail_kib) = cols[idx - 1].parse::<u64>() {
-                return avail_kib.checked_mul(1024);
+pub(crate) fn workspace_root() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Some(proj) = directories::ProjectDirs::from("com", "ffen", "ffen") {
+            if let Some(runtime) = proj.runtime_dir() {
+                return runtime.join("work");
+            }
+            return proj.data_local_dir().join("work");
+        }
+    }
+    std::env::temp_dir().join(format!("ffen-work-{}", user_tag()))
+}
+
+/// Ensures a directory exists and, on Unix, is owned by the current effective user
+/// with no group/other permissions (`0o700`), defending against pre-created `/tmp` hijacks.
+fn ensure_private_root_dir(dir: &Path) -> io::Result<()> {
+    reject_links(dir)?;
+    if let Some(parent) = dir.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            create_private_dir_all(parent)?;
+        }
+    }
+    match create_private_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Workspace root is not a regular directory",
+            ));
+        }
+        // SAFETY: POSIX `geteuid(2)` takes no arguments.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Workspace root is owned by another user",
+            ));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            let recheck = fs::symlink_metadata(dir)?;
+            if recheck.uid() != euid || recheck.permissions().mode() & 0o077 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Workspace root permissions are not private",
+                ));
             }
         }
     }
-    None
-}
-
-pub(crate) fn workspace_root() -> PathBuf {
-    std::env::temp_dir().join(format!("ffen-work-{}", user_tag()))
+    Ok(())
 }
 
 pub(crate) fn reject_links(path: &Path) -> io::Result<()> {
@@ -247,6 +311,93 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     #[cfg(not(any(unix, windows)))]
     {
         fs::create_dir(path)
+    }
+}
+
+pub(crate) fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        missing.push(cur);
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+            _ => break,
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match create_private_dir(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Atomically writes `data` to `path` via a private sibling temp file, fsyncing both
+/// the file and its parent directory. Retries transient Windows rename sharing violations.
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    reject_links(path)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_private_dir_all(parent)?;
+        }
+    }
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", uuid::Uuid::new_v4()));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut f = create_private_file(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    let rename_res = rename_with_retry(&tmp_path, path);
+
+    if let Err(e) = rename_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    sync_parent(path)?;
+    Ok(())
+}
+
+fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        const MAX_RETRIES: u32 = 8;
+        for attempt in 0..=MAX_RETRIES {
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && attempt < MAX_RETRIES => {
+                    std::thread::sleep(std::time::Duration::from_millis(15 * (attempt as u64 + 1)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
     }
 }
 
@@ -321,16 +472,31 @@ pub(crate) struct PrivateWorkspace {
 }
 
 fn coordination_lock() -> io::Result<fs::File> {
-    let path = std::env::temp_dir().join(format!("ffen-work-setup-{}.lock", user_tag()));
+    let lock_dir = workspace_root();
+    ensure_private_root_dir(&lock_dir)?;
+    let path = lock_dir.join(format!(".ffen-work-setup-{}.lock", user_tag()));
     reject_links(&path)?;
     let mut opts = fs::OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let file = opts.open(path)?;
+    let file = opts.open(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        // SAFETY: POSIX `geteuid(2)` takes no arguments.
+        let euid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Coordination lock is not a regular file owned by current user",
+            ));
+        }
+    }
     file.lock()?;
     Ok(file)
 }
@@ -338,7 +504,11 @@ fn coordination_lock() -> io::Result<fs::File> {
 impl PrivateWorkspace {
     pub(crate) fn new_in(root: &Path) -> io::Result<Self> {
         reject_links(root)?;
-        fs::create_dir_all(root)?;
+        if root == workspace_root() {
+            ensure_private_root_dir(root)?;
+        } else {
+            fs::create_dir_all(root)?;
+        }
         let _root_lock = coordination_lock()?;
         cleanup_stale(root)?;
         let path = root.join(format!(".ffen-work-{}", uuid::Uuid::new_v4()));
@@ -622,27 +792,61 @@ mod windows {
         fn FindClose(handle: *mut c_void) -> i32;
     }
     fn wide(path: &Path) -> Vec<u16> {
-        let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let mut raw: Vec<u16> = path.as_os_str().encode_wide().collect();
         // Add extended-length `\\?\` prefix for long absolute paths (>= 248 UTF-16 code units).
-        if raw.len() >= 248 && path.is_absolute() && !raw.starts_with(&[b'\\' as u16, b'\\' as u16])
-        {
-            let mut prefixed = Vec::with_capacity(raw.len() + 5);
-            prefixed.extend_from_slice(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
-            prefixed.extend_from_slice(&raw);
-            prefixed.push(0);
-            prefixed
-        } else {
-            let mut out = Vec::with_capacity(raw.len() + 1);
-            out.extend_from_slice(&raw);
-            out.push(0);
-            out
+        if raw.len() >= 248 && path.is_absolute() {
+            // Win32 extended-length paths require backslashes, not forward slashes.
+            for ch in &mut raw {
+                if *ch == b'/' as u16 {
+                    *ch = b'\\' as u16;
+                }
+            }
+            let is_extended =
+                raw.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+            if !is_extended {
+                let is_unc = raw.starts_with(&[b'\\' as u16, b'\\' as u16]);
+                if is_unc {
+                    let mut prefixed = Vec::with_capacity(raw.len() + 7);
+                    prefixed.extend_from_slice(&[
+                        b'\\' as u16,
+                        b'\\' as u16,
+                        b'?' as u16,
+                        b'\\' as u16,
+                        b'U' as u16,
+                        b'N' as u16,
+                        b'C' as u16,
+                        b'\\' as u16,
+                    ]);
+                    prefixed.extend_from_slice(&raw[2..]);
+                    prefixed.push(0);
+                    return prefixed;
+                }
+                let mut prefixed = Vec::with_capacity(raw.len() + 5);
+                prefixed.extend_from_slice(&[
+                    b'\\' as u16,
+                    b'\\' as u16,
+                    b'?' as u16,
+                    b'\\' as u16,
+                ]);
+                prefixed.extend_from_slice(&raw);
+                prefixed.push(0);
+                return prefixed;
+            }
         }
+        let mut out = Vec::with_capacity(raw.len() + 1);
+        out.extend_from_slice(&raw);
+        out.push(0);
+        out
     }
     pub(super) fn is_symlink_or_junction_reparse_point(path: &Path) -> bool {
         const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
         const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
         let invalid_handle = (-1isize) as *mut c_void;
-        let wide_path = wide(path);
+        let mut wide_path = wide(path);
+        // `FindFirstFileW` fails on non-root paths with a trailing backslash.
+        while wide_path.len() > 4 && wide_path[wide_path.len() - 2] == b'\\' as u16 {
+            wide_path.remove(wide_path.len() - 2);
+        }
         let mut data = std::mem::MaybeUninit::<Win32FindDataW>::zeroed();
         // SAFETY: `wide_path` is NUL-terminated UTF-16 and `data` points to valid uninit memory.
         let handle = unsafe { FindFirstFileW(wide_path.as_ptr(), data.as_mut_ptr()) };
@@ -825,11 +1029,24 @@ mod tests {
     }
 
     #[test]
-    fn parse_df_pk_handles_spaces_in_mount_point() {
-        let sample = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1 488245288 120000000 368245288 25% /Volumes/My External Drive\n";
-        assert_eq!(
-            parse_df_pk_available_bytes(sample),
-            Some(368_245_288u64 * 1024)
-        );
+    fn available_disk_space_handles_relative_nonexistent_path() {
+        let space = available_disk_space(Path::new("ffen_nonexistent_relative_file.ffen"))
+            .expect("current working directory should report available space");
+        assert!(space > 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_tree_handles_readonly_files_without_permission_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("ffen_sync_tree_readonly_{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let ro_file = root.join("readonly.txt");
+        fs::write(&ro_file, b"immutable").unwrap();
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+        sync_tree(&root).expect("sync_tree should succeed on read-only files");
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
 }

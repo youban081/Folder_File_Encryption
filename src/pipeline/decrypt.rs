@@ -489,7 +489,7 @@ fn decrypt_folder_container(
 
         if let Some(parent) = staged_path.parent().filter(|_| !ctx.verify_only) {
             if !created_staged_dirs.contains(parent) {
-                fs::create_dir_all(parent)?;
+                crate::secure_fs::create_private_dir_all(parent)?;
                 created_staged_dirs.insert(parent.to_path_buf());
             }
         }
@@ -551,7 +551,10 @@ fn decrypt_folder_container(
             let mut output_file = if ctx.verify_only {
                 None
             } else {
-                Some(create_private_file(&task.staged_path)?)
+                Some(BufWriter::with_capacity(
+                    256 * 1024,
+                    create_private_file(&task.staged_path)?,
+                ))
             };
             let mut sink = io::sink();
             let mut writer: &mut dyn Write = match output_file.as_mut() {
@@ -566,6 +569,10 @@ fn decrypt_folder_container(
                 ctx.cancel.as_deref(),
             )?;
             writer.flush()?;
+            let output_file = output_file
+                .map(|bw| bw.into_inner())
+                .transpose()
+                .map_err(|e| FfenError::Io(e.into_error()))?;
 
             check_cancelled(ctx.cancel)?;
 
@@ -642,9 +649,9 @@ fn decrypt_folder_container(
     let output_path = ctx.output_dir.join(&manifest.root_name);
     let staged_path = staged_root.join(&manifest.root_name);
     if !manifest.is_single_file {
-        fs::create_dir_all(&staged_path)?;
+        crate::secure_fs::create_private_dir_all(&staged_path)?;
         for empty_dir in &validated_empty_dirs {
-            fs::create_dir_all(staged_path.join(empty_dir))?;
+            crate::secure_fs::create_private_dir_all(&staged_path.join(empty_dir))?;
         }
     }
     // Metadata is already applied through each task's original file handle.

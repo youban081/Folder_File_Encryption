@@ -9,6 +9,7 @@
 1. [수정 전 감사](reports/01-initial-audit.ko.md)
 2. [보안 수정 및 회귀 검증](reports/02-remediation.ko.md)
 3. [GUI 전용 최적화](reports/03-optimization.ko.md)
+4. [종합 보안·신뢰성·성능·UX 점검 및 개선 (4차)](reports/04-comprehensive-audit-and-fixes.ko.md)
 
 ## 현재 상태
 

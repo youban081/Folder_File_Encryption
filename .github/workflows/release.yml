@@ -56,11 +56,20 @@ jobs:
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
       - name: Build GUI release
         run: cargo build --locked --release --bin ffen
-      - name: Bundle dependency licenses and font notices
+      - name: Bundle dependency licenses and font notices (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           cargo metadata --locked --format-version 1 | Set-Content -Encoding utf8 "$env:RUNNER_TEMP/ffen-metadata.json"
           python scripts/package_licenses.py "$env:RUNNER_TEMP/ffen-metadata.json" dist/licenses
+      - name: Bundle dependency licenses and font notices (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/ffen-metadata.json"
+          PY="$(command -v python3 || command -v python)"
+          "$PY" scripts/package_licenses.py "$RUNNER_TEMP/ffen-metadata.json" dist/licenses
       - name: Optional Windows Authenticode signing
         if: runner.os == 'Windows' && env.HAS_WINDOWS_CERT == 'true'
         env:

@@ -27,21 +27,18 @@ static LAST_COPIED_RECOVERY_KEY: Mutex<Option<Zeroizing<String>>> = Mutex::new(N
 /// Actions emitted by the authentication UI back to `FfenApp`.
 pub enum AuthAction {
     Initialize {
-        master_password: String,
+        master_password: Zeroizing<String>,
     },
     Unlock {
-        master_password: String,
+        master_password: Zeroizing<String>,
     },
     Recover {
-        recovery_key: String,
-        new_master_password: String,
-    },
-    ImportBackup {
-        src_path: PathBuf,
+        recovery_key: Zeroizing<String>,
+        new_master_password: Zeroizing<String>,
     },
     ImportAuthenticatedBackup {
         src_path: PathBuf,
-        master_password: String,
+        master_password: Zeroizing<String>,
     },
 }
 
@@ -65,10 +62,6 @@ impl std::fmt::Debug for AuthAction {
                 .debug_struct("ImportAuthenticatedBackup")
                 .field("src_path", src_path)
                 .field("master_password", &"[REDACTED]")
-                .finish(),
-            Self::ImportBackup { src_path } => f
-                .debug_struct("ImportBackup")
-                .field("src_path", src_path)
                 .finish(),
         }
     }
@@ -272,41 +265,40 @@ impl AuthState {
                         ui.separator();
                         ui.add_space(6.0);
                         ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    !busy,
-                                    egui::Button::new(
-                                        RichText::new(tr(
-                                            lang,
-                                            "백업 Keystore 가져오기",
-                                            "Import Backup Keystore",
-                                            "バックアップKeystoreをインポート",
-                                        ))
-                                        .size(12.5)
-                                        .color(Color32::from_rgb(148, 163, 184)),
-                                    ),
-                                )
-                                .on_hover_text(tr(
-                                    lang,
-                                    "백업의 마스터 비밀번호를 입력한 뒤 가져오세요. 기존 저장소는 별도 사본으로 보존됩니다.",
-                                    "Enter the backup master password before importing. The existing keystore is retained in a separate copy.",
-                                    "バックアップのマスターパスワードを入力してから取り込んでください。既存のキーストアは別のコピーとして保存されます。",
-                                ))
-                                .clicked()
+                            if !self.recovery_mode
+                                && ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new(
+                                            RichText::new(tr(
+                                                lang,
+                                                "백업 Keystore 가져오기",
+                                                "Import Backup Keystore",
+                                                "バックアップKeystoreをインポート",
+                                            ))
+                                            .size(12.5)
+                                            .color(pal.text_secondary),
+                                        ),
+                                    )
+                                    .on_hover_text(tr(
+                                        lang,
+                                        "백업의 마스터 비밀번호를 입력한 뒤 가져오세요. 기존 저장소는 별도 사본으로 보존됩니다.",
+                                        "Enter the backup master password before importing. The existing keystore is retained in a separate copy.",
+                                        "バックアップのマスターパスワードを入力してから取り込んでください。既存のキーストアは別のコピーとして保存されます。",
+                                    ))
+                                    .clicked()
                             {
-                                if let Some(src_path) = rfd::FileDialog::new()
+                                if self.password_input.is_empty() {
+                                    self.validation_error = Some(tr(lang, "가져오기 전에 백업의 마스터 비밀번호를 입력하세요.", "Enter the backup master password before importing.", "取り込む前にバックアップのマスターパスワードを入力してください。").to_string());
+                                } else if let Some(src_path) = rfd::FileDialog::new()
                                     .add_filter("ffen Keystore", &["db"])
                                     .pick_file()
                                 {
-                                    if self.password_input.is_empty() {
-                                        self.validation_error = Some(tr(lang, "가져오기 전에 백업의 마스터 비밀번호를 입력하세요.", "Enter the backup master password before importing.", "取り込む前にバックアップのマスターパスワードを入力してください。").to_string());
-                                    } else {
-                                        let master_password = std::mem::take(&mut self.password_input);
-                                        self.clear_secret_inputs();
-                                        self.validation_error = None;
-                                        self.recovery_mode = false;
-                                        action = Some(AuthAction::ImportAuthenticatedBackup { src_path, master_password });
-                                    }
+                                    let master_password = Zeroizing::new(std::mem::take(&mut self.password_input));
+                                    self.clear_secret_inputs();
+                                    self.validation_error = None;
+                                    self.recovery_mode = false;
+                                    action = Some(AuthAction::ImportAuthenticatedBackup { src_path, master_password });
                                 }
                             }
                         });
@@ -336,6 +328,7 @@ impl AuthState {
     ) -> Option<AuthAction> {
         let mut action = None;
 
+        let pal = ThemePalette::for_ctx(ui.ctx());
         ui.label(
             RichText::new(tr(
                 lang,
@@ -345,7 +338,7 @@ impl AuthState {
             ))
             .size(18.0)
             .strong()
-            .color(Color32::WHITE),
+            .color(pal.text_primary),
         );
         ui.add_space(4.0);
         ui.label(
@@ -356,7 +349,7 @@ impl AuthState {
                 "初回起動です。すべての暗号化鍵を安全に保護するマスターパスワードを設定してください。（8文字以上）",
             ))
             .size(12.5)
-            .color(Color32::from_rgb(156, 163, 175)),
+            .color(pal.text_secondary),
         );
         ui.add_space(14.0);
 
@@ -456,7 +449,7 @@ impl AuthState {
                 );
             } else {
                 self.validation_error = None;
-                let pw = std::mem::take(&mut self.password_input);
+                let pw = Zeroizing::new(std::mem::take(&mut self.password_input));
                 self.clear_secret_inputs();
                 action = Some(AuthAction::Initialize {
                     master_password: pw,
@@ -475,16 +468,17 @@ impl AuthState {
     ) -> Option<AuthAction> {
         let mut action = None;
 
+        let pal = ThemePalette::for_ctx(ui.ctx());
         ui.label(
             RichText::new(tr(
                 lang,
                 "볼트 잠금 해제",
                 "Unlock Vault",
-                "ボールトのロック解除",
+                "ボルトのロック解除",
             ))
             .size(18.0)
             .strong()
-            .color(Color32::WHITE),
+            .color(pal.text_primary),
         );
         ui.add_space(4.0);
         ui.label(
@@ -495,7 +489,7 @@ impl AuthState {
                 "暗号化されたキーストアのロックを解除するにはマスターパスワードを入力してください。",
             ))
             .size(12.5)
-            .color(Color32::from_rgb(156, 163, 175)),
+            .color(pal.text_secondary),
         );
         ui.add_space(14.0);
 
@@ -553,7 +547,7 @@ impl AuthState {
                 );
             } else {
                 self.validation_error = None;
-                let pw = std::mem::take(&mut self.password_input);
+                let pw = Zeroizing::new(std::mem::take(&mut self.password_input));
                 self.clear_secret_inputs();
                 action = Some(AuthAction::Unlock {
                     master_password: pw,
@@ -599,6 +593,7 @@ impl AuthState {
     ) -> Option<AuthAction> {
         let mut action = None;
 
+        let pal = ThemePalette::for_ctx(ui.ctx());
         ui.label(
             RichText::new(tr(
                 lang,
@@ -608,7 +603,7 @@ impl AuthState {
             ))
             .size(18.0)
             .strong()
-            .color(Color32::WHITE),
+            .color(pal.text_primary),
         );
         ui.add_space(4.0);
         ui.label(
@@ -619,7 +614,7 @@ impl AuthState {
                 "バックアップした256ビットのリカバリーキーを入力し、新しいマスターパスワードを設定してください。",
             ))
             .size(12.5)
-            .color(Color32::from_rgb(156, 163, 175)),
+            .color(pal.text_secondary),
         );
         ui.add_space(12.0);
 
@@ -745,8 +740,8 @@ impl AuthState {
                 );
             } else {
                 self.validation_error = None;
-                let rk = std::mem::take(&mut self.recovery_key_input);
-                let pw = std::mem::take(&mut self.password_input);
+                let rk = Zeroizing::new(std::mem::take(&mut self.recovery_key_input));
+                let pw = Zeroizing::new(std::mem::take(&mut self.password_input));
                 self.clear_secret_inputs();
                 action = Some(AuthAction::Recover {
                     recovery_key: rk,
@@ -1102,6 +1097,9 @@ fn copy_recovery_key_with_auto_clear(
 /// Immediately clears the OS clipboard if it still contains the last copied recovery key.
 /// Called on keystore lock and application exit.
 pub fn clear_recovery_clipboard_now() {
+    // Invalidate any pending auto-clear timer threads so they do not wake up later and touch
+    // unrelated clipboard contents.
+    CLIPBOARD_CLEAR_GEN.fetch_add(1, Ordering::SeqCst);
     let expected = LAST_COPIED_RECOVERY_KEY
         .lock()
         .ok()
@@ -1263,15 +1261,15 @@ pub fn format_printable_recovery_sheet(recovery_key: &str, lang: Language) -> St
         "Print this sheet, store it in a secure offline location, and delete this HTML file from your PC.",
         "このシートを印刷して安全なオフライン場所に保管した後、PCからこのHTMLファイルを削除してください。",
     );
-    let escaped_key: String = recovery_key
-        .chars()
-        .map(|c| match c {
-            '&' => "&amp;".to_string(),
-            '<' => "&lt;".to_string(),
-            '>' => "&gt;".to_string(),
-            _ => c.to_string(),
-        })
-        .collect();
+    let mut escaped_key = Zeroizing::new(String::with_capacity(recovery_key.len() + 16));
+    for c in recovery_key.chars() {
+        match c {
+            '&' => escaped_key.push_str("&amp;"),
+            '<' => escaped_key.push_str("&lt;"),
+            '>' => escaped_key.push_str("&gt;"),
+            _ => escaped_key.push(c),
+        }
+    }
     let html_lang = match lang {
         Language::Korean => "ko",
         Language::English => "en",
@@ -1280,6 +1278,7 @@ pub fn format_printable_recovery_sheet(recovery_key: &str, lang: Language) -> St
     let generated_label = tr(lang, "생성 시각", "Generated", "作成日時");
     let timestamp = jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S");
 
+    let escaped_ref = escaped_key.as_str();
     format!(
         "<!DOCTYPE html>\n<html lang=\"{html_lang}\">\n<head>\n<meta charset=\"utf-8\">\n<title>{title}</title>\n\
          <style>body{{font-family:sans-serif;max-width:720px;margin:40px auto;padding:24px;color:#111;}}\
@@ -1287,7 +1286,7 @@ pub fn format_printable_recovery_sheet(recovery_key: &str, lang: Language) -> St
          .key{{font-family:monospace;font-size:20px;letter-spacing:1px;word-break:break-all;padding:14px;background:#fff;border:1px dashed #64748b;margin:16px 0;}}\
          .warn{{color:#b91c1c;font-weight:bold;}}</style>\n</head>\n<body>\n\
          <div class=\"box\">\n<h1>{title}</h1>\n<p>{generated_label}: {timestamp}</p>\n\
-         <div class=\"key\">{escaped_key}</div>\n<p class=\"warn\">{warning}</p>\n</div>\n</body>\n</html>\n"
+         <div class=\"key\">{escaped_ref}</div>\n<p class=\"warn\">{warning}</p>\n</div>\n</body>\n</html>\n"
     )
 }
 
@@ -1300,7 +1299,7 @@ mod tests {
         let init = format!(
             "{:?}",
             AuthAction::Initialize {
-                master_password: "super-secret-password".to_string(),
+                master_password: Zeroizing::new("super-secret-password".to_string()),
             }
         );
         assert!(!init.contains("super-secret-password"));
@@ -1309,7 +1308,7 @@ mod tests {
         let unlock = format!(
             "{:?}",
             AuthAction::Unlock {
-                master_password: "unlock-secret-123".to_string(),
+                master_password: Zeroizing::new("unlock-secret-123".to_string()),
             }
         );
         assert!(!unlock.contains("unlock-secret-123"));
@@ -1318,8 +1317,8 @@ mod tests {
         let recover = format!(
             "{:?}",
             AuthAction::Recover {
-                recovery_key: "AAAA-BBBB-CCCC-DDDD".to_string(),
-                new_master_password: "new-secret-password".to_string(),
+                recovery_key: Zeroizing::new("AAAA-BBBB-CCCC-DDDD".to_string()),
+                new_master_password: Zeroizing::new("new-secret-password".to_string()),
             }
         );
         assert!(!recover.contains("AAAA-BBBB-CCCC-DDDD"));
@@ -1328,11 +1327,14 @@ mod tests {
 
         let import = format!(
             "{:?}",
-            AuthAction::ImportBackup {
+            AuthAction::ImportAuthenticatedBackup {
                 src_path: PathBuf::from("/tmp/backup.ffen.db"),
+                master_password: Zeroizing::new("backup-pass-123".to_string()),
             }
         );
         assert!(import.contains("backup.ffen.db"));
+        assert!(!import.contains("backup-pass-123"));
+        assert!(import.contains("[REDACTED]"));
     }
 
     #[test]

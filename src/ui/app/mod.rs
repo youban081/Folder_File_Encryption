@@ -60,6 +60,8 @@ enum DeleteOriginalStep {
 #[derive(Debug, Clone)]
 struct PendingOriginalDelete {
     paths: Vec<PathBuf>,
+    /// Precomputed `path.is_dir()` flags so modal rendering avoids per-frame syscalls.
+    is_dirs: Vec<bool>,
     step: DeleteOriginalStep,
 }
 
@@ -75,6 +77,9 @@ struct PendingVaultDelete {
 struct VaultPreviewState {
     vault_path: PathBuf,
     inspection: VaultInspection,
+    /// Precomputed lowercase relative paths and total byte count to avoid per-frame allocations.
+    rel_paths_lower: Vec<String>,
+    total_bytes: u64,
     selected: HashSet<String>,
     search: String,
 }
@@ -203,6 +208,9 @@ pub struct FfenApp {
     vault_only_missing: bool,
     log_warnings_only: bool,
     focus_vault_search: bool,
+    /// True after `LockKeystore` is sent until `WorkerEvent::Locked` is received; prevents
+    /// stale in-flight events from the previous session from re-unlocking or leaking secrets.
+    lock_pending: bool,
 
     logs: VecDeque<LogEntry>,
 }
@@ -297,6 +305,7 @@ impl FfenApp {
             vault_only_missing: false,
             log_warnings_only: false,
             focus_vault_search: false,
+            lock_pending: false,
             logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
         };
 
@@ -358,6 +367,9 @@ impl FfenApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(
             app_window_title(self.language).to_string(),
         ));
+        if let Some(tray) = &self.tray {
+            tray.set_language(self.language);
+        }
     }
 
     fn apply_theme_to_ctx(&self, ctx: &egui::Context) {
@@ -419,10 +431,26 @@ impl FfenApp {
 
     fn set_vaults(&mut self, vaults: Vec<VaultSummary>) {
         let lang = self.language;
+        let prev_paths: HashMap<Uuid, Option<String>> = self
+            .vault_cache
+            .iter()
+            .map(|e| (e.vault.id, e.vault.vault_path.clone()))
+            .collect();
         self.vault_cache = vaults
             .into_iter()
             .map(|v| CachedVaultEntry::from_summary_in(v, lang))
             .collect();
+        // Prune stale health badges for removed or relinked vaults.
+        let current_paths: HashMap<Uuid, Option<&str>> = self
+            .vault_cache
+            .iter()
+            .map(|e| (e.vault.id, e.vault.vault_path.as_deref()))
+            .collect();
+        self.vault_health.retain(|id, _| {
+            current_paths
+                .get(id)
+                .is_some_and(|cur| prev_paths.get(id).map(|p| p.as_deref()) == Some(*cur))
+        });
         self.rebuild_filtered_vaults();
     }
 
@@ -482,16 +510,33 @@ impl FfenApp {
         Some(remaining.max(Duration::from_millis(50)))
     }
 
+    /// Consistently clears all unlocked session state, secrets, and sensitive path logs.
+    pub(super) fn clear_unlocked_session_state(&mut self) {
+        self.unlocked = false;
+        self.clear_vaults();
+        self.vault_health.clear();
+        self.pending_vault_delete = None;
+        self.vault_preview = None;
+        self.pending_original_delete = None;
+        self.clear_password_change_inputs();
+        self.pw_show = false;
+        self.pw_change_pending = false;
+        self.pw_change_status = None;
+        self.rk_rotate_pending = false;
+        self.rk_rotate_status = None;
+        self.watch_active = false;
+        self.active_watch_dir = None;
+        self.active_watch_output_dir = None;
+        self.progress = None;
+        self.logs.clear();
+        self.auth.on_locked();
+    }
+
     fn send_command(&mut self, cmd: WorkerCommand) {
         if matches!(cmd, WorkerCommand::LockKeystore) {
-            // Hide secrets immediately; the worker cooperatively cancels and wipes its keys.
-            self.unlocked = false;
-            self.clear_vaults();
-            self.vault_preview = None;
-            self.pending_original_delete = None;
-            self.pending_vault_delete = None;
-            self.clear_password_change_inputs();
-            self.auth.on_locked();
+            // Hide secrets immediately; gate in-flight events until WorkerEvent::Locked arrives.
+            self.lock_pending = true;
+            self.clear_unlocked_session_state();
         }
         if let Err(e) = self.worker.send(cmd) {
             let msg = match self.language {
@@ -855,42 +900,40 @@ impl eframe::App for FfenApp {
             }
             if let Some(auth_action) = auth_action {
                 match auth_action {
-                    AuthAction::Initialize { master_password } => {
+                    AuthAction::Initialize {
+                        mut master_password,
+                    } => {
                         self.send_command(WorkerCommand::InitializeKeystore {
                             path: self.keystore_path.clone(),
-                            master_password,
+                            master_password: std::mem::take(&mut *master_password),
                         });
                     }
-                    AuthAction::Unlock { master_password } => {
+                    AuthAction::Unlock {
+                        mut master_password,
+                    } => {
                         self.send_command(WorkerCommand::UnlockKeystore {
                             path: self.keystore_path.clone(),
-                            master_password,
+                            master_password: std::mem::take(&mut *master_password),
                         });
                     }
                     AuthAction::Recover {
-                        recovery_key,
-                        new_master_password,
+                        mut recovery_key,
+                        mut new_master_password,
                     } => {
                         self.send_command(WorkerCommand::RecoverKeystore {
                             path: self.keystore_path.clone(),
-                            recovery_key,
-                            new_master_password,
-                        });
-                    }
-                    AuthAction::ImportBackup { src_path } => {
-                        self.send_command(WorkerCommand::ImportKeystoreBackup {
-                            src_path,
-                            dest_path: self.keystore_path.clone(),
+                            recovery_key: std::mem::take(&mut *recovery_key),
+                            new_master_password: std::mem::take(&mut *new_master_password),
                         });
                     }
                     AuthAction::ImportAuthenticatedBackup {
                         src_path,
-                        master_password,
+                        mut master_password,
                     } => {
                         self.send_command(WorkerCommand::ImportAuthenticatedKeystoreBackup {
                             src_path,
                             dest_path: self.keystore_path.clone(),
-                            master_password,
+                            master_password: std::mem::take(&mut *master_password),
                         });
                     }
                 }
@@ -1146,6 +1189,7 @@ mod tests {
             vault_only_missing: false,
             log_warnings_only: false,
             focus_vault_search: false,
+            lock_pending: false,
             logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
         }
     }
@@ -1368,6 +1412,7 @@ mod tests {
             ] {
                 app.pending_original_delete = Some(PendingOriginalDelete {
                     paths: vec![dir.join("a.txt"), dir.clone()],
+                    is_dirs: vec![false, true],
                     step,
                 });
                 let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1416,6 +1461,8 @@ mod tests {
                     ],
                     empty_dirs: vec!["empty_sub".to_string()],
                 },
+                rel_paths_lower: vec!["sub/doc.txt".to_string(), "readme.md".to_string()],
+                total_bytes: 2048,
                 selected,
                 search: String::new(),
             });
